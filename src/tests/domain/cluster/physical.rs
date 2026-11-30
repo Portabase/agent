@@ -824,6 +824,11 @@ async fn chain_restore_round_trip_pg18() {
 }
 
 #[tokio::test]
+async fn chain_restore_round_trip_pg19() {
+    chain_restore_round_trip("19").await;
+}
+
+#[tokio::test]
 async fn encrypted_chain_restores() {
     init_tracing_for_test();
     let (_container, cfg) = start_physical_cluster("17", true).await;
