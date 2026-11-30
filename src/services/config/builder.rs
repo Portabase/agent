@@ -30,11 +30,9 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         _ => optional(&db.username),
     };
     let password = match db.db_type {
-        DbType::Postgresql
-        | DbType::PostgresqlCluster
-        | DbType::Mysql
-        | DbType::Mariadb
-        | DbType::Mssql => required(&db.password, &db.name, "password")?,
+        DbType::Mysql | DbType::Mariadb | DbType::Mssql => {
+            required(&db.password, &db.name, "password")?
+        }
         _ => optional(&db.password),
     };
     let host = match db.db_type {
@@ -117,5 +115,10 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         volume_name,
         container_name: db.container_name.clone(),
         options: db.options.unwrap_or_default(),
+        ca_path: db.ca_path, // or read from config if available
+        tls_cert_path: db.tls_cert_path,
+        tls_key_path: db.tls_key_path,
+        use_tls: db.use_tls.unwrap_or_default(),
+        ssl_mode: db.ssl_mode,
     })
 }

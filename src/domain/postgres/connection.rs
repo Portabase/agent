@@ -1,13 +1,18 @@
 use crate::domain::postgres::format::PostgresDumpFormat;
 use crate::services::config::DatabaseConfig;
 use crate::settings::CONFIG;
-use anyhow::Result;
+use anyhow::{Context, Result};
+use std::io::Cursor;
 use std::path::Path;
-use tokio_postgres::{Client, Config, NoTls};
-use tracing::{error, info};
+use tokio_postgres::{Client, Config, config::SslMode};
+use tracing::{debug, error, info};
+
+use rustls::ClientConfig;
+use rustls_tokio_postgres::MakeRustlsConnect;
 
 pub async fn connect(cfg: &DatabaseConfig) -> Result<Client> {
     info!("Connecting to postgres database {}:{}", cfg.host, cfg.port);
+    debug!("postgres::connection::connect: cfg {:?}", cfg);
 
     let mut config = Config::new();
     config
@@ -17,13 +22,287 @@ pub async fn connect(cfg: &DatabaseConfig) -> Result<Client> {
         .password(&cfg.password)
         .dbname(&cfg.database);
 
-    let (client, connection) = config.connect(NoTls).await?;
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            error!("Postgres connection error: {}", e);
+    if cfg.use_tls {
+        if let Some(mode_str) = &cfg.ssl_mode {
+            debug!("postgres::connection::connect: mode_str {}", mode_str);
+            let ssl_mode = match mode_str.as_str() {
+                "prefer" => SslMode::Prefer,
+                "require" => SslMode::Require,
+                _ => SslMode::Disable,
+            };
+            debug!("postgres::connection::connect: ssl_mode {:?}", ssl_mode);
+            config.ssl_mode(ssl_mode);
         }
-    });
-    Ok(client)
+
+        debug!(
+            "postgres::connection::connect: About to load root certs from {:?}",
+            cfg.ca_path
+        );
+        let root_store = load_root_certs(cfg.ca_path.as_deref()).await?;
+        debug!("postgres::connection::connect: Root certs loaded");
+
+        debug!(
+            "postgres::connection::connect: About to load client certs from {:?} and key from {:?}",
+            cfg.tls_cert_path, cfg.tls_key_path
+        );
+        let (client_certs, client_key) =
+            load_client_certs_and_key(cfg.tls_cert_path.as_deref(), cfg.tls_key_path.as_deref())
+                .await?;
+        debug!("postgres::connection::connect: Client certs and key loaded");
+
+        debug!(
+            "postgres::connection::connect: Creating MakeRustlsConnect with {} root certs",
+            root_store.len()
+        );
+        debug!(
+            "postgres::connection::connect: Client certs count: {}",
+            client_certs.len()
+        );
+        debug!(
+            "postgres::connection::connect: About to connect to {}:{}",
+            cfg.host, cfg.port
+        );
+
+        let client_config = ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_client_auth_cert(client_certs, client_key)?;
+
+        let tls = MakeRustlsConnect::new(client_config);
+
+        debug!("postgres::connection::connect: Attempting connection with timeout (10s)");
+
+        match tokio::time::timeout(std::time::Duration::from_secs(10), config.connect(tls)).await {
+            Ok(Ok((client, connection))) => {
+                debug!("postgres::connection::connect: Connection successful");
+                tokio::spawn(async move {
+                    if let Err(e) = connection.await {
+                        error!("Postgres connection error: {}", e);
+                    }
+                });
+                Ok(client)
+            }
+            Ok(Err(e)) => {
+                error!(
+                    "postgres::connection::connect: TLS connection failed: {:?}",
+                    e
+                );
+                Err(anyhow::anyhow!("Failed to connect to PostgreSQL: {}", e))
+            }
+            Err(elapsed) => {
+                error!(
+                    "postgres::connection::connect: Connection timeout after 10s: {}",
+                    elapsed
+                );
+                Err(anyhow::anyhow!("PostgreSQL connection timeout"))
+            }
+        }
+    } else {
+        use tokio_postgres::NoTls;
+        let (client, connection) = config.connect(NoTls).await?;
+
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                error!("Postgres connection error: {}", e);
+            }
+        });
+
+        Ok(client)
+    }
+}
+
+async fn load_root_certs(ca_path: Option<&str>) -> Result<rustls::RootCertStore> {
+    let mut root_store = rustls::RootCertStore::empty();
+
+    if let Some(path) = ca_path {
+        debug!(
+            "postgres::connection::load_root_certs: Reading CA from {}",
+            path
+        );
+
+        // Add a timeout to catch hangs
+        let ca_file = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::fs::read(path),
+        )
+        .await
+        {
+            Ok(Ok(data)) => {
+                debug!(
+                    "postgres::connection::load_root_certs: CA file read successfully, {} bytes",
+                    data.len()
+                );
+                data
+            }
+            Ok(Err(e)) => {
+                error!(
+                    "postgres::connection::load_root_certs: Failed to read CA file: {}",
+                    e
+                );
+                return Err(anyhow::anyhow!("Failed to read CA certificate file: {}", e));
+            }
+            Err(_) => {
+                error!(
+                    "postgres::connection::load_root_certs: Timeout reading CA file after 5 seconds"
+                );
+                return Err(anyhow::anyhow!("Timeout reading CA certificate file"));
+            }
+        };
+
+        debug!(
+            "postgres::connection::load_root_certs: About to parse {} bytes",
+            ca_file.len()
+        );
+
+        let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(&ca_file))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to parse CA certificate")?;
+
+        debug!(
+            "postgres::connection::load_root_certs: Parsed {} CA certificates",
+            certs.len()
+        );
+
+        for cert in &certs {
+            root_store
+                .add(cert.clone())
+                .context("Failed to add CA certificate to root store")?;
+        }
+
+        debug!(
+            "postgres::connection::load_root_certs: All {} certificates added to root store",
+            certs.len()
+        );
+    }
+
+    debug!("postgres::connection::load_root_certs: Returning root store");
+    Ok(root_store)
+}
+
+async fn load_client_certs_and_key(
+    cert_path: Option<&str>,
+    key_path: Option<&str>,
+) -> Result<(
+    Vec<rustls::pki_types::CertificateDer<'static>>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+)> {
+    let cert_path =
+        cert_path.ok_or_else(|| anyhow::anyhow!("Client certificate path is required"))?;
+    let key_path = key_path.ok_or_else(|| anyhow::anyhow!("Client key path is required"))?;
+
+    debug!(
+        "postgres::connection::load_client_certs_and_key: Reading cert from {}",
+        cert_path
+    );
+    let cert_file = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::fs::read(cert_path),
+    )
+    .await
+    {
+        Ok(Ok(data)) => {
+            debug!(
+                "postgres::connection::load_client_certs_and_key: Cert file read, {} bytes",
+                data.len()
+            );
+            data
+        }
+        Ok(Err(e)) => {
+            error!(
+                "postgres::connection::load_client_certs_and_key: Failed to read cert file: {}",
+                e
+            );
+            return Err(anyhow::anyhow!(
+                "Failed to read client certificate file: {}",
+                e
+            ));
+        }
+        Err(_) => {
+            error!("postgres::connection::load_client_certs_and_key: Timeout reading cert file");
+            return Err(anyhow::anyhow!("Timeout reading client certificate file"));
+        }
+    };
+
+    debug!(
+        "postgres::connection::load_client_certs_and_key: Reading key from {}",
+        key_path
+    );
+    let key_file =
+        match tokio::time::timeout(std::time::Duration::from_secs(5), tokio::fs::read(key_path))
+            .await
+        {
+            Ok(Ok(data)) => {
+                debug!(
+                    "postgres::connection::load_client_certs_and_key: Key file read, {} bytes",
+                    data.len()
+                );
+                data
+            }
+            Ok(Err(e)) => {
+                error!(
+                    "postgres::connection::load_client_certs_and_key: Failed to read key file: {}",
+                    e
+                );
+                return Err(anyhow::anyhow!("Failed to read client key file: {}", e));
+            }
+            Err(_) => {
+                error!("postgres::connection::load_client_certs_and_key: Timeout reading key file");
+                return Err(anyhow::anyhow!("Timeout reading client key file"));
+            }
+        };
+
+    debug!("postgres::connection::load_client_certs_and_key: Parsing certificates");
+    let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(&cert_file))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("Failed to parse client certificate")?;
+
+    debug!(
+        "postgres::connection::load_client_certs_and_key: Parsed {} certs, loading key",
+        certs.len()
+    );
+
+    let key = load_private_key(&key_file)?;
+
+    debug!("postgres::connection::load_client_certs_and_key: Successfully loaded cert and key");
+
+    Ok((certs, key))
+}
+
+fn load_private_key(key_data: &[u8]) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
+    let key_str = String::from_utf8_lossy(key_data);
+
+    if key_str.contains("-----BEGIN PRIVATE KEY-----") {
+        // PKCS#8 format
+        let keys = rustls_pemfile::pkcs8_private_keys(&mut Cursor::new(key_data))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to parse PKCS#8 private key")?;
+
+        keys.into_iter()
+            .next()
+            .map(|k| k.into())
+            .ok_or_else(|| anyhow::anyhow!("No PKCS#8 private key found"))
+    } else if key_str.contains("-----BEGIN EC PRIVATE KEY-----") {
+        // SEC1/EC format
+        let keys = rustls_pemfile::ec_private_keys(&mut Cursor::new(key_data))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to parse EC private key")?;
+
+        keys.into_iter()
+            .next()
+            .map(|k| k.into())
+            .ok_or_else(|| anyhow::anyhow!("No EC private key found"))
+    } else if key_str.contains("-----BEGIN RSA PRIVATE KEY-----") {
+        // Traditional RSA format (PKCS#1)
+        let keys = rustls_pemfile::rsa_private_keys(&mut Cursor::new(key_data))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to parse RSA private key")?;
+
+        keys.into_iter()
+            .next()
+            .map(|k| k.into())
+            .ok_or_else(|| anyhow::anyhow!("No RSA private key found"))
+    } else {
+        Err(anyhow::anyhow!("Unsupported private key format"))
+    }
 }
 
 pub async fn server_version(cfg: &DatabaseConfig) -> Result<String> {
@@ -63,7 +342,6 @@ pub async fn can_drop_database(cfg: &DatabaseConfig) -> Result<bool> {
         .await?;
     Ok(row.get(0))
 }
-
 
 pub fn select_pg_path(version: &str) -> std::path::PathBuf {
     select_pg_path_with(version, &CONFIG.pg_bin_dir)
