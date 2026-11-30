@@ -269,6 +269,40 @@
         "method": "physical",
         "full_every_days": 7
       }
+    },
+    {
+      "name": "Test database - PostgreSQL 19",
+      "database": "devdb19",
+      "type": "postgresql",
+      "username": "devuser",
+      "password": "changeme",
+      "port": 5432,
+      "host": "db-postgres-19",
+      "generated_id": "19190000-0000-4000-8000-000000000001"
+    },
+    {
+      "name": "Test database - PostgreSQL 19 cluster",
+      "database": "postgres",
+      "type": "postgresql-cluster",
+      "username": "devuser",
+      "password": "changeme",
+      "port": 5432,
+      "host": "db-postgres-19",
+      "generated_id": "19190000-0000-4000-8000-000000000002"
+    },
+    {
+      "name": "Test database - PostgreSQL 19 physical incremental",
+      "database": "postgres",
+      "type": "postgresql-cluster",
+      "username": "portabase_backup",
+      "password": "changeme-physical",
+      "port": 5432,
+      "host": "db-postgres-19",
+      "generated_id": "19190000-0000-4000-8000-000000000003",
+      "options": {
+        "method": "physical",
+        "full_every_days": 7
+      }
     }
   ]
 }
