@@ -164,6 +164,7 @@ pub fn base_backup(
             .args(["-Ft", "-X", "stream"])
             .arg(format!("--compress={compression}"))
             .args(["-w", "-v"])
+            .envs(crate::domain::postgres::tls::libpq_env(cfg))
             .env("PGPASSWORD", &cfg.password);
         let mut label = format!("pg_basebackup --compress={compression}");
         if let Some(parent_manifest) = parent_manifest {

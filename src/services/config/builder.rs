@@ -30,11 +30,9 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         _ => optional(&db.username),
     };
     let password = match db.db_type {
-        DbType::Postgresql
-        | DbType::PostgresqlCluster
-        | DbType::Mysql
-        | DbType::Mariadb
-        | DbType::Mssql => required(&db.password, &db.name, "password")?,
+        DbType::Mysql | DbType::Mariadb | DbType::Mssql => {
+            required(&db.password, &db.name, "password")?
+        }
         _ => optional(&db.password),
     };
     let host = match db.db_type {
