@@ -47,6 +47,22 @@ services:
     networks:
       - portabase
 
+  db-postgres-19:
+    container_name: db-postgres-19
+    image: postgres:19-alpine
+    command: ["postgres", "-c", "summarize_wal=on", "-c", "checkpoint_timeout=60s"]
+    ports:
+      - "5441:5432"
+    volumes:
+      - postgres-data-19:/var/lib/postgresql
+      - ./scripts/postgres/physical-init.sh:/docker-entrypoint-initdb.d/10-physical.sh:ro
+    environment:
+      - POSTGRES_DB=devdb19
+      - POSTGRES_USER=devuser
+      - POSTGRES_PASSWORD=changeme
+    networks:
+      - portabase
+
   db-mariadb:
     container_name: db-mariadb
     image: mariadb:latest
@@ -213,6 +229,7 @@ volumes:
   postgres-data:
   postgres-data-2:
   postgres-data-physical:
+  postgres-data-19:
   mariadb-data:
   mysql-data:
   mongodb-data:

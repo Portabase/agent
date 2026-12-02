@@ -8,7 +8,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SUITE="bookworm-pgdg"
 BASE="https://apt.postgresql.org/pub/repos/apt"
-VERSIONS=(12 13 14 15 16 17 18)
+VERSIONS=(12 13 14 15 16 17 18 19)
 ARCHES=(amd64 arm64)
 
 work="$(mktemp -d)"

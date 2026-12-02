@@ -72,26 +72,17 @@ RUN ARCH=$(dpkg --print-architecture) \
 ARG TARGETARCH
 
 # =========================
-# PostgreSQL client binaries (versions 12-18)
+# PostgreSQL client binaries
 # =========================
 
-RUN for v in 12 13 14 15 16 17 18; do \
-        mkdir -p /usr/lib/postgresql/$v/bin; \
-    done
+COPY assets/tools/${TARGETARCH}/postgresql/ /tmp/pg/
 
-COPY assets/tools/amd64/postgresql/ /tmp/pg-x64/
-COPY assets/tools/arm64/postgresql/ /tmp/pg-arm/
-
-RUN if [ "$TARGETARCH" = "amd64" ]; then \
-        for v in 12 13 14 15 16 17 18; do \
-            cp -r /tmp/pg-x64/postgresql-$v/bin/* /usr/lib/postgresql/$v/bin/; \
-        done; \
-    elif [ "$TARGETARCH" = "arm64" ]; then \
-        for v in 12 13 14 15 16 17 18; do \
-            cp -r /tmp/pg-arm/postgresql-$v/bin/* /usr/lib/postgresql/$v/bin/; \
-        done; \
-    fi && \
-    rm -rf /tmp/pg-x64 /tmp/pg-arm && \
+RUN for dir in /tmp/pg/postgresql-*; do \
+        major=${dir##*-}; \
+        mkdir -p /usr/lib/postgresql/$major; \
+        cp -r $dir/bin /usr/lib/postgresql/$major/; \
+    done && \
+    rm -rf /tmp/pg && \
     chmod +x /usr/lib/postgresql/*/bin/*
 
 
