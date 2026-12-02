@@ -225,6 +225,18 @@ services:
       timeout: 5s
       retries: 20
 
+  db-supabase:
+    container_name: db-supabase
+    image: supabase/postgres:17.6.1.054
+    ports:
+      - "5443:5432"
+    environment:
+      POSTGRES_PASSWORD: changeme
+    volumes:
+      - supabase-data:/var/lib/postgresql/data
+    networks:
+      - portabase
+
 volumes:
   postgres-data:
   postgres-data-2:
@@ -241,6 +253,7 @@ volumes:
   valkey-data-auth:
   firebird-data:
   mssql-data:
+  supabase-data:
 
 networks:
   portabase:

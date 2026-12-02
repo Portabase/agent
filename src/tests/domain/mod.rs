@@ -7,5 +7,6 @@ mod redis;
 mod valkey;
 mod firebird;
 mod mssql;
+mod supabase;
 mod docker_volume;
 pub(crate) mod files;

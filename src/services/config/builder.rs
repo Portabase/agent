@@ -26,7 +26,8 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         | DbType::PostgresqlCluster
         | DbType::Mysql
         | DbType::Mariadb
-        | DbType::Mssql => required(&db.username, &db.name, "username")?,
+        | DbType::Mssql
+        | DbType::Supabase => required(&db.username, &db.name, "username")?,
         _ => optional(&db.username),
     };
     let password = match db.db_type {
@@ -34,7 +35,8 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         | DbType::PostgresqlCluster
         | DbType::Mysql
         | DbType::Mariadb
-        | DbType::Mssql => required(&db.password, &db.name, "password")?,
+        | DbType::Mssql
+        | DbType::Supabase => required(&db.password, &db.name, "password")?,
         _ => optional(&db.password),
     };
     let host = match db.db_type {
@@ -46,7 +48,8 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         | DbType::Redis
         | DbType::Firebird
         | DbType::Valkey
-        | DbType::Mssql => required(&db.host, &db.name, "host")?,
+        | DbType::Mssql
+        | DbType::Supabase => required(&db.host, &db.name, "host")?,
         DbType::Sqlite | DbType::DockerVolume | DbType::Files => optional(&db.host),
     };
 
@@ -58,7 +61,8 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         | DbType::Redis
         | DbType::Firebird
         | DbType::Valkey
-        | DbType::Mssql => required(&db.port, &db.name, "port")?,
+        | DbType::Mssql
+        | DbType::Supabase => required(&db.port, &db.name, "port")?,
         DbType::MongoDB | DbType::Sqlite | DbType::DockerVolume | DbType::Files => {
             db.port.unwrap_or(0)
         }
@@ -68,7 +72,7 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         DbType::Sqlite | DbType::Redis | DbType::Valkey | DbType::DockerVolume | DbType::Files => {
             optional(&db.database)
         }
-        DbType::PostgresqlCluster => db
+        DbType::PostgresqlCluster | DbType::Supabase => db
             .database
             .clone()
             .unwrap_or_else(|| "postgres".to_string()),

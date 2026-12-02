@@ -73,6 +73,11 @@ seed-mssql:
     docker exec -i rust-dev sqlcmd -S "db-mssql,1433" -U sa -P "$MSSQL_SA_PASSWORD" -N disable -i /app/scripts/mssql/seed.sql
     echo "Done"
 
+seed-supabase:
+    echo "Seeding Supabase..."
+    docker exec -i -e PGPASSWORD=changeme db-supabase psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 < ./scripts/supabase/seed.sql
+    echo "Done"
+
 seed-all:
     just seed-mongo
     just seed-mysql
@@ -82,6 +87,7 @@ seed-all:
     just seed-mongo
     just seed-firebird
     just seed-mssql
+    just seed-supabase
 
 test:
     echo "Build test image (with grcov included)"

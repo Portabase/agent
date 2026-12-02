@@ -18,6 +18,7 @@ pub enum DbType {
     #[serde(rename = "docker-volume")]
     DockerVolume,
     Files,
+    Supabase,
 }
 
 impl DbType {
@@ -34,6 +35,7 @@ impl DbType {
             DbType::Firebird => "firebird",
             DbType::Mssql => "mssql",
             DbType::DockerVolume => "docker-volume",
+            DbType::Supabase => "supabase",
             DbType::Files => "files",
         }
     }

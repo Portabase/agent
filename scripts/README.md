@@ -44,3 +44,11 @@ docker exec -it db-sqlite sqlite3 /workspace/data/app.db "SELECT name FROM sqlit
 ```bash
 docker compose -f docker-compose.test.yml run agent-test bash -c "cargo clean && cargo test" 
 ```
+## Supabase
+
+```bash
+docker compose -f docker-compose.databases.yml up -d db-supabase
+just seed-supabase
+```
+
+`Test database - Supabase` in `databases.json` targets `db-supabase` (image `supabase/postgres`, user `postgres`, not superuser, with the `auth` and `storage` schemas). The seed creates `public.todos` with row level security, a user in `auth.users` and the login role `app_reader`. A backup holds `roles.sql`, `schema.sql` and `data.sql` from `supabase db dump` (Supabase CLI, shipped in the agent image). A restore replays them with `psql --single-transaction` and only succeeds on a new, empty Supabase project.
