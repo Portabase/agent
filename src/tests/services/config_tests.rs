@@ -305,10 +305,10 @@ fn build_config_applies_type_defaults() {
 fn build_config_rejects_missing_required_field() {
     let input: InputDatabaseConfig = serde_json::from_str(
         r#"{
-            "name": "pg",
-            "type": "postgresql",
-            "username": "postgres",
-            "port": 5432,
+            "name": "mysql",
+            "type": "mysql",
+            "username": "root",
+            "port": 3306,
             "host": "localhost",
             "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681"
         }"#,
@@ -317,6 +317,27 @@ fn build_config_rejects_missing_required_field() {
 
     let err = build_config(input).unwrap_err();
     assert!(err.contains("password"), "unexpected error: {err}");
+}
+
+#[test]
+fn build_config_allows_postgres_without_password() {
+    let input: InputDatabaseConfig = serde_json::from_str(
+        r#"{
+            "name": "pg",
+            "type": "postgresql",
+            "username": "certuser",
+            "database": "app",
+            "port": 5432,
+            "host": "localhost",
+            "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681",
+            "options": {"ssl_mode": "verify-full", "ssl_root_cert": "/certs/ca.crt", "ssl_cert": "/certs/client.crt", "ssl_key": "/certs/client.key"}
+        }"#,
+    )
+    .unwrap();
+
+    let cfg = build_config(input).unwrap();
+    assert_eq!(cfg.password, "");
+    assert_eq!(cfg.options["ssl_mode"], "verify-full");
 }
 
 #[test]

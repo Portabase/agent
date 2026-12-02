@@ -56,11 +56,6 @@ pub struct DatabaseConfig {
     pub volume_name: String,
     pub container_name: Option<String>,
     pub options: HashMap<String, serde_json::Value>,
-    pub use_tls: bool,
-    pub ssl_mode: Option<String>,
-    pub ca_path: Option<String>,
-    pub tls_cert_path: Option<String>,
-    pub tls_key_path: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -86,11 +81,6 @@ pub struct InputDatabaseConfig {
     pub volume_name: Option<String>,
     pub container_name: Option<String>,
     pub options: Option<HashMap<String, serde_json::Value>>,
-    pub use_tls: Option<bool>,
-    pub ssl_mode: Option<String>,
-    pub ca_path: Option<String>,
-    pub tls_cert_path: Option<String>,
-    pub tls_key_path: Option<String>,
 }
 
 #[allow(dead_code)]
