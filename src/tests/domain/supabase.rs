@@ -119,6 +119,12 @@ async fn supabase_backup_restores_into_a_new_project() {
         .await
         .unwrap();
 
+    let restore_again = target
+        .restore(&archive, Arc::new(JobLogger::new()))
+        .await
+        .unwrap_err();
+    assert!(format!("{restore_again:#}").contains("new, empty Supabase project"));
+
     let client = connect(&target_config).await.unwrap();
     let todos: i64 = client
         .query_one("select count(*) from public.todos", &[])
