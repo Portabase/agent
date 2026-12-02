@@ -1,0 +1,143 @@
+use crate::services::backup::logger::JobLogger;
+use crate::services::config::DatabaseConfig;
+use anyhow::{Context, Result, bail};
+use std::path::Path;
+use std::process::Command;
+use std::time::Instant;
+
+pub(crate) const ONLINE_BACKUP_NEEDS_ARCHIVE_LOGGING: &str = "SQL2413N";
+
+pub(crate) fn identifier(value: &str, field: &str, database_name: &str) -> Result<String> {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        return Ok(value.to_string());
+    }
+    bail!("Db2 {field} '{value}' of {database_name} may only contain letters, digits and _")
+}
+
+pub(crate) fn image_timestamp(image_file_name: &str) -> Result<&str> {
+    image_file_name
+        .rsplit('.')
+        .nth(1)
+        .filter(|timestamp| timestamp.len() == 14 && timestamp.chars().all(|character| character.is_ascii_digit()))
+        .with_context(|| format!("{image_file_name} is not a Db2 backup image (DATABASE.0.INSTANCE.DBPART000.<timestamp>.001)"))
+}
+
+pub(crate) fn image_includes_logs(image_header: &str) -> bool {
+    image_header
+        .lines()
+        .any(|line| line.trim_start().starts_with("Includes Logs") && line.contains("-- 1"))
+}
+
+pub(crate) fn rollforward_pending(database_configuration: &str) -> bool {
+    database_configuration
+        .lines()
+        .find(|line| line.trim_start().starts_with("Rollforward pending"))
+        .and_then(|line| line.rsplit('=').next())
+        .is_some_and(|value| value.trim() != "NO")
+}
+
+pub(crate) struct Db2Instance {
+    pub(crate) instance_owner: String,
+    pub(crate) database: String,
+    running_as_root: bool,
+}
+
+impl Db2Instance {
+    pub(crate) fn new(cfg: &DatabaseConfig) -> Result<Self> {
+        let instance_owner = cfg
+            .options
+            .get("instance")
+            .and_then(|value| value.as_str())
+            .unwrap_or("db2inst1");
+        Ok(Self {
+            instance_owner: identifier(instance_owner, "instance", &cfg.name)?,
+            database: identifier(&cfg.database, "database", &cfg.name)?,
+            running_as_root: unsafe { libc::geteuid() } == 0,
+        })
+    }
+
+    pub(crate) fn run_shell(&self, script: &str) -> Result<(Option<i32>, String)> {
+        let output = if self.running_as_root {
+            Command::new("su")
+                .args(["-", &self.instance_owner, "-c", script])
+                .output()
+        } else {
+            Command::new("sh").args(["-c", script]).output()
+        }
+        .with_context(|| format!("Failed to run {script}"))?;
+        let combined_output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok((output.status.code(), combined_output.trim().to_string()))
+    }
+
+    pub(crate) fn run_db2_command(
+        &self,
+        script: &str,
+        logger: &JobLogger,
+    ) -> Result<(Option<i32>, String)> {
+        let started_at = Instant::now();
+        let (exit_code, output) = self.run_shell(script)?;
+        logger.log_command(
+            script,
+            Some(output.clone()),
+            exit_code,
+            Some(started_at.elapsed().as_millis() as f64),
+        );
+        Ok((exit_code, output))
+    }
+
+    pub(crate) fn run_db2_command_checked(
+        &self,
+        script: &str,
+        logger: &JobLogger,
+    ) -> Result<String> {
+        match self.run_db2_command(script, logger)? {
+            (Some(0 | 2), output) => Ok(output),
+            (exit_code, output) => bail!("Db2 command failed ({exit_code:?}): {script}: {output}"),
+        }
+    }
+
+    pub(crate) fn quiesce(&self, logger: &JobLogger) -> bool {
+        let database = &self.database;
+        self.run_db2_command_checked(
+            &format!("db2 connect to {database} && db2 quiesce database immediate force connections && db2 connect reset"),
+            logger,
+        )
+        .is_ok()
+    }
+
+    pub(crate) fn unquiesce(&self, logger: &JobLogger) {
+        let database = &self.database;
+        let script =
+            format!("db2 connect to {database} && db2 unquiesce database && db2 connect reset");
+        if let Err(error) = self.run_db2_command_checked(&script, logger) {
+            logger.log("warn", format!("Could not unquiesce {database}: {error}"));
+        }
+    }
+
+    pub(crate) fn give_to_instance_owner(&self, path: &Path) -> Result<()> {
+        if !self.running_as_root {
+            return Ok(());
+        }
+        let status = Command::new("chown")
+            .arg("-R")
+            .arg(&self.instance_owner)
+            .arg(path)
+            .status()?;
+        if !status.success() {
+            bail!(
+                "Cannot give {} to the instance owner {}",
+                path.display(),
+                self.instance_owner
+            );
+        }
+        Ok(())
+    }
+}

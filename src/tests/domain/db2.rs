@@ -1,4 +1,4 @@
-use crate::domain::db2::command_line::{
+use crate::domain::db2::instance::{
     identifier, image_includes_logs, image_timestamp, rollforward_pending,
 };
 

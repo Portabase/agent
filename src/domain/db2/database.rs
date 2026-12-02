@@ -1,4 +1,4 @@
-use super::command_line;
+use super::{backup, ping, restore};
 use crate::domain::factory::Database;
 use crate::services::backup::logger::JobLogger;
 use crate::services::config::DatabaseConfig;
@@ -25,19 +25,25 @@ impl Database for Db2Database {
     }
 
     async fn ping(&self) -> Result<bool> {
-        command_line::ping(&self.cfg).await
+        ping::run(self.cfg.clone()).await
     }
 
     async fn backup(&self, backup_directory: &Path, logger: Arc<JobLogger>) -> Result<PathBuf> {
         FileLock::acquire(&self.cfg.generated_id, DbOpLock::Backup.as_str()).await?;
-        let outcome = command_line::backup(&self.cfg, backup_directory, &logger).await;
+        let outcome = backup::run(
+            self.cfg.clone(),
+            backup_directory.to_path_buf(),
+            self.file_extension(),
+            logger,
+        )
+        .await;
         FileLock::release(&self.cfg.generated_id).await?;
         outcome
     }
 
-    async fn restore(&self, image_file: &Path, logger: Arc<JobLogger>) -> Result<()> {
+    async fn restore(&self, restore_file: &Path, logger: Arc<JobLogger>) -> Result<()> {
         FileLock::acquire(&self.cfg.generated_id, DbOpLock::Restore.as_str()).await?;
-        let outcome = command_line::restore(&self.cfg, image_file, &logger).await;
+        let outcome = restore::run(self.cfg.clone(), restore_file.to_path_buf(), logger).await;
         FileLock::release(&self.cfg.generated_id).await?;
         outcome
     }

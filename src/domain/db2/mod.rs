@@ -1,2 +1,5 @@
-pub(crate) mod command_line;
+mod backup;
 pub mod database;
+pub(crate) mod instance;
+mod ping;
+mod restore;
