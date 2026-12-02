@@ -21,7 +21,9 @@ pub async fn run(
         instance.give_to_instance_owner(&image_dir)?;
         let image_dir_path = image_dir.display();
 
-        let online_backup = format!("db2 backup db {database} online to {image_dir_path} compress include logs without prompting");
+        let credentials = instance.credentials_clause();
+        let online_backup =
+            format!("db2 backup db {database}{credentials} online to {image_dir_path} compress include logs without prompting");
         match instance.run_db2_command(&online_backup, &logger)? {
             (Some(0 | 2), _) => {}
             (_, output) if output.contains(ONLINE_BACKUP_NEEDS_ARCHIVE_LOGGING) => {
@@ -31,7 +33,7 @@ pub async fn run(
                 );
                 let quiesced = instance.quiesce(&logger);
                 let offline_backup = instance.run_db2_command_checked(
-                    &format!("db2 deactivate db {database}; db2 backup db {database} to {image_dir_path} compress without prompting"),
+                    &format!("db2 deactivate db {database}{credentials}; db2 backup db {database}{credentials} to {image_dir_path} compress without prompting"),
                     &logger,
                 );
                 if quiesced {

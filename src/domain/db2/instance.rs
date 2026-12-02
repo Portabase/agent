@@ -40,9 +40,13 @@ pub(crate) fn rollforward_pending(database_configuration: &str) -> bool {
         .is_some_and(|value| value.trim() != "NO")
 }
 
+const PASSWORD_VARIABLE: &str = "DB2_PASSWORD";
+
 pub(crate) struct Db2Instance {
     pub(crate) instance_owner: String,
     pub(crate) database: String,
+    username: Option<String>,
+    password: String,
     running_as_root: bool,
 }
 
@@ -56,19 +60,42 @@ impl Db2Instance {
         Ok(Self {
             instance_owner: identifier(instance_owner, "instance", &cfg.name)?,
             database: identifier(&cfg.database, "database", &cfg.name)?,
+            username: (!cfg.username.is_empty())
+                .then(|| identifier(&cfg.username, "username", &cfg.name))
+                .transpose()?,
+            password: cfg.password.clone(),
             running_as_root: unsafe { libc::geteuid() } == 0,
         })
     }
 
-    pub(crate) fn run_shell(&self, script: &str) -> Result<(Option<i32>, String)> {
-        let output = if self.running_as_root {
-            Command::new("su")
-                .args(["-", &self.instance_owner, "-c", script])
-                .output()
-        } else {
-            Command::new("sh").args(["-c", script]).output()
+    pub(crate) fn credentials_clause(&self) -> String {
+        match &self.username {
+            Some(username) => format!(" user {username} using \"${PASSWORD_VARIABLE}\""),
+            None => String::new(),
         }
-        .with_context(|| format!("Failed to run {script}"))?;
+    }
+
+    pub(crate) fn run_shell(&self, script: &str) -> Result<(Option<i32>, String)> {
+        let mut command = if self.running_as_root {
+            let mut command = Command::new("su");
+            command.args([
+                "--whitelist-environment",
+                PASSWORD_VARIABLE,
+                "-",
+                &self.instance_owner,
+                "-c",
+                script,
+            ]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        let output = command
+            .env(PASSWORD_VARIABLE, &self.password)
+            .output()
+            .with_context(|| format!("Failed to run {script}"))?;
         let combined_output = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -107,7 +134,7 @@ impl Db2Instance {
     pub(crate) fn quiesce(&self, logger: &JobLogger) -> bool {
         let database = &self.database;
         self.run_db2_command_checked(
-            &format!("db2 connect to {database} && db2 quiesce database immediate force connections && db2 connect reset"),
+            &format!("db2 connect to {database}{} && db2 quiesce database immediate force connections && db2 connect reset", self.credentials_clause()),
             logger,
         )
         .is_ok()
@@ -115,8 +142,10 @@ impl Db2Instance {
 
     pub(crate) fn unquiesce(&self, logger: &JobLogger) {
         let database = &self.database;
-        let script =
-            format!("db2 connect to {database} && db2 unquiesce database && db2 connect reset");
+        let script = format!(
+            "db2 connect to {database}{} && db2 unquiesce database && db2 connect reset",
+            self.credentials_clause()
+        );
         if let Err(error) = self.run_db2_command_checked(&script, logger) {
             logger.log("warn", format!("Could not unquiesce {database}: {error}"));
         }

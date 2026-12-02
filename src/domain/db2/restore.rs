@@ -26,6 +26,7 @@ pub async fn run(cfg: DatabaseConfig, restore_file: PathBuf, logger: Arc<JobLogg
 
         let image_header = instance.run_db2_command_checked(&format!("db2ckbkp -h {}", restore_file.display()), &logger)?;
         let log_target_clause = if image_includes_logs(&image_header) { format!(" logtarget {logs_dir_path}") } else { String::new() };
+        let credentials = instance.credentials_clause();
         let into_clause = if source_database.eq_ignore_ascii_case(target_database) {
             String::new()
         } else {
@@ -41,7 +42,7 @@ pub async fn run(cfg: DatabaseConfig, restore_file: PathBuf, logger: Arc<JobLogg
         let restore_outcome = (|| -> Result<()> {
             instance.run_db2_command_checked(
                 &format!(
-                    "db2 restore db {source_database} from {image_dir_path} taken at {timestamp}{into_clause}{log_target_clause} replace existing without prompting"
+                    "db2 restore db {source_database}{credentials} from {image_dir_path} taken at {timestamp}{into_clause}{log_target_clause} replace existing without prompting"
                 ),
                 &logger,
             )?;
@@ -50,10 +51,10 @@ pub async fn run(cfg: DatabaseConfig, restore_file: PathBuf, logger: Arc<JobLogg
                 let overflow_clause = if log_target_clause.is_empty() {
                     String::new()
                 } else {
-                    format!(" overflow log path ({logs_dir_path})")
+                    format!(" overflow log path \\({logs_dir_path}\\)")
                 };
                 instance.run_db2_command_checked(
-                    &format!("db2 \"rollforward db {target_database} to end of backup and complete{overflow_clause}\""),
+                    &format!("db2 rollforward db {target_database}{credentials} to end of backup and complete{overflow_clause}"),
                     &logger,
                 )?;
             }

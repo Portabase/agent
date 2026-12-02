@@ -8,8 +8,9 @@ pub async fn run(cfg: DatabaseConfig) -> Result<bool> {
         info!("Running ping for Db2 database {}", cfg.name);
         let instance = Db2Instance::new(&cfg)?;
         let (exit_code, output) = instance.run_shell(&format!(
-            "db2 connect to {} > /dev/null && db2 connect reset > /dev/null",
-            instance.database
+            "db2 connect to {}{} > /dev/null && db2 connect reset > /dev/null",
+            instance.database,
+            instance.credentials_clause()
         ))?;
         if exit_code != Some(0) {
             error!("Db2 ping failed for {}: {}", cfg.name, output);
