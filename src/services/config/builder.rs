@@ -47,7 +47,7 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         | DbType::Firebird
         | DbType::Valkey
         | DbType::Mssql => required(&db.host, &db.name, "host")?,
-        DbType::Sqlite | DbType::DockerVolume | DbType::Files => optional(&db.host),
+        DbType::Sqlite | DbType::DockerVolume | DbType::Files | DbType::Db2 => optional(&db.host),
     };
 
     let port = match db.db_type {
@@ -59,7 +59,7 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         | DbType::Firebird
         | DbType::Valkey
         | DbType::Mssql => required(&db.port, &db.name, "port")?,
-        DbType::MongoDB | DbType::Sqlite | DbType::DockerVolume | DbType::Files => {
+        DbType::MongoDB | DbType::Sqlite | DbType::DockerVolume | DbType::Files | DbType::Db2 => {
             db.port.unwrap_or(0)
         }
     };
