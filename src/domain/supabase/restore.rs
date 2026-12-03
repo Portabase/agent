@@ -46,11 +46,12 @@ pub async fn run(cfg: DatabaseConfig, restore_file: PathBuf, logger: Arc<JobLogg
 
         if !output.status.success() {
             logger.log_command(command_label, Some(stderr.clone()), output.status.code(), Some(duration_ms));
-            anyhow::bail!(
-                "Supabase restore failed for {} (the target must be a new, empty Supabase project): {}",
-                cfg.name,
-                stderr.trim()
-            );
+            let requirement = if stderr.contains("must be owner of") {
+                format!("{} must own the database {}, as on a hosted Supabase project", cfg.username, cfg.database)
+            } else {
+                "the target must be a new, empty Supabase project".to_string()
+            };
+            anyhow::bail!("Supabase restore failed for {} ({requirement}): {}", cfg.name, stderr.trim());
         }
         logger.log_command(command_label, if stderr.is_empty() { None } else { Some(stderr) }, Some(0), Some(duration_ms));
         logger.log("info", format!("Supabase restore finished for {}", cfg.name));
