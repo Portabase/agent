@@ -1,4 +1,4 @@
-use super::instance::{Db2Instance, ONLINE_BACKUP_NEEDS_ARCHIVE_LOGGING};
+use super::instance::{CLP_WARNING_EXIT_CODE, Db2Instance, ONLINE_BACKUP_NEEDS_ARCHIVE_LOGGING};
 use crate::services::backup::logger::JobLogger;
 use crate::services::config::DatabaseConfig;
 use anyhow::{Context, Result};
@@ -25,7 +25,7 @@ pub async fn run(
         let online_backup =
             format!("db2 backup db {database}{credentials} online to {image_dir_path} compress include logs without prompting");
         match instance.run_db2_command(&online_backup, &logger)? {
-            (Some(0 | 2), _) => {}
+            (Some(0 | CLP_WARNING_EXIT_CODE), _) => {}
             (_, output) if output.contains(ONLINE_BACKUP_NEEDS_ARCHIVE_LOGGING) => {
                 logger.log(
                     "warn",

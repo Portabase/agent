@@ -6,6 +6,7 @@ use std::process::Command;
 use std::time::Instant;
 
 pub(crate) const ONLINE_BACKUP_NEEDS_ARCHIVE_LOGGING: &str = "SQL2413N";
+pub(crate) const CLP_WARNING_EXIT_CODE: i32 = 2;
 
 pub(crate) fn identifier(value: &str, field: &str, database_name: &str) -> Result<String> {
     if !value.is_empty()
@@ -111,12 +112,26 @@ impl Db2Instance {
     ) -> Result<(Option<i32>, String)> {
         let started_at = Instant::now();
         let (exit_code, output) = self.run_shell(script)?;
+        let completed_with_warning = exit_code == Some(CLP_WARNING_EXIT_CODE);
         logger.log_command(
             script,
             Some(output.clone()),
-            exit_code,
+            if completed_with_warning {
+                Some(0)
+            } else {
+                exit_code
+            },
             Some(started_at.elapsed().as_millis() as f64),
         );
+        if completed_with_warning {
+            logger.log(
+                "warn",
+                format!(
+                    "Db2 completed with a warning: {}",
+                    output.lines().next().unwrap_or_default()
+                ),
+            );
+        }
         Ok((exit_code, output))
     }
 
@@ -126,7 +141,7 @@ impl Db2Instance {
         logger: &JobLogger,
     ) -> Result<String> {
         match self.run_db2_command(script, logger)? {
-            (Some(0 | 2), output) => Ok(output),
+            (Some(0 | CLP_WARNING_EXIT_CODE), output) => Ok(output),
             (exit_code, output) => bail!("Db2 command failed ({exit_code:?}): {script}: {output}"),
         }
     }
