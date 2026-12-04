@@ -461,6 +461,7 @@ fn offline_cfg() -> DatabaseConfig {
         volume_name: String::new(),
         container_name: None,
         options: HashMap::new(),
+        hooks: None,
     }
 }
 

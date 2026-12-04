@@ -68,6 +68,7 @@ async fn cluster_config(container: &ContainerAsync<Postgres>, user: &str) -> Dat
         volume_name: "".to_string(),
         container_name: None,
         options: std::collections::HashMap::new(),
+        hooks: None,
     }
 }
 

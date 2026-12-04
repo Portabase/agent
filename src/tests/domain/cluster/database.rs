@@ -17,6 +17,7 @@ fn cluster_config() -> DatabaseConfig {
         volume_name: String::new(),
         container_name: None,
         options: std::collections::HashMap::new(),
+        hooks: None,
     }
 }
 

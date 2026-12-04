@@ -141,6 +141,7 @@ fn volume_config(volume_name: &str) -> crate::services::config::DatabaseConfig {
         volume_name: volume_name.to_string(),
         container_name: None,
         options: std::collections::HashMap::new(),
+        hooks: None,
     }
 }
 

@@ -35,6 +35,7 @@ async fn create_config() -> (ContainerAsync<Mongo>, DatabaseConfig) {
         volume_name: "".to_string(),
         container_name: None,
         options: std::collections::HashMap::new(),
+        hooks: None,
     };
 
     (container, config)
@@ -166,6 +167,7 @@ fn uri_cfg(host: &str, port: u16, user: &str, pass: &str) -> DatabaseConfig {
         volume_name: String::new(),
         container_name: None,
         options: std::collections::HashMap::new(),
+        hooks: None,
     }
 }
 
