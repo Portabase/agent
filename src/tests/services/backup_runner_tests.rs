@@ -23,6 +23,7 @@ fn sqlite_config(path: &str) -> DatabaseConfig {
         volume_name: String::new(),
         container_name: None,
         options: HashMap::new(),
+        hooks: None,
     }
 }
 

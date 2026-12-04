@@ -108,6 +108,7 @@ async fn a_restore_whose_download_fails_is_reported_as_failed_with_its_logs() {
         volume_name: String::new(),
         container_name: None,
         options: HashMap::new(),
+        hooks: None,
     };
 
     let service = RestoreService::new(Arc::new(ctx));

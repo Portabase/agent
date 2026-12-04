@@ -1,5 +1,7 @@
+use super::hooks::JobHooks;
 use super::logger::JobLogger;
-use super::models::BackupResult;
+use super::models::{BackupResult, UploadResult};
+use super::result::JobStatus;
 use super::service::BackupService;
 use crate::domain::postgres::cluster::physical::decision::{Decision, decide};
 use crate::domain::postgres::cluster::physical::{backup, checks, manifest};
@@ -12,24 +14,24 @@ use crate::utils::locks::{DbOpLock, FileLock};
 use anyhow::Result;
 use chrono::Utc;
 use std::sync::Arc;
-use std::time::Instant;
 use tempfile::TempDir;
 
 impl BackupService {
-    pub async fn execute_physical_backup(
+    /// Returns the physical outcome so the caller can report it after the finish hooks.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn physical_backup_and_upload(
         &self,
-        generated_id: String,
-        db_cfg: DatabaseConfig,
+        db_cfg: &DatabaseConfig,
         storages: Vec<DatabaseStorage>,
         encrypt: bool,
-        backup: BackupResponse,
+        backup: &BackupResponse,
         method: BackupMethod,
-        logger: Arc<JobLogger>,
-        start: Instant,
-    ) -> Result<()> {
+        job_hooks: &JobHooks,
+        logger: &Arc<JobLogger>,
+    ) -> Result<(BackupResult, Vec<UploadResult>, Option<PhysicalOutcome>)> {
         let backup_id = backup.backup.id.clone();
         let mut result = BackupResult {
-            generated_id: generated_id.clone(),
+            generated_id: db_cfg.generated_id.clone(),
             db_type: db_cfg.db_type.clone(),
             status: "failed".into(),
             backup_file: None,
@@ -37,10 +39,12 @@ impl BackupService {
         };
 
         let outcome = self
-            .take_physical_backup(&db_cfg, &generated_id, &backup, Arc::clone(&logger))
+            .take_physical_backup(db_cfg, &db_cfg.generated_id, backup, Arc::clone(logger))
             .await;
+        let dump_status = if outcome.is_ok() { JobStatus::Success } else { JobStatus::Failed };
+        job_hooks.post(dump_status, logger).await;
 
-        let (uploads, physical) = match outcome {
+        match outcome {
             Ok((physical_backup, physical, work_dir)) => {
                 result.status = "success".into();
                 result.backup_file = Some(physical_backup.bundle);
@@ -51,25 +55,18 @@ impl BackupService {
                         storages,
                         encrypt,
                         &backup_id,
-                        Arc::clone(&logger),
+                        Arc::clone(logger),
                         Some("physical"),
                     )
                     .await;
                 drop(work_dir);
-                (uploads?, Some(physical))
+                Ok((result, uploads?, Some(physical)))
             }
             Err(error) => {
                 logger.log("error", format!("Physical backup failed: {error:#}"));
-                (vec![], None)
+                Ok((result, vec![], None))
             }
-        };
-
-        logger.log("info", "Database backup job finished".to_string());
-        let duration_ms = start.elapsed().as_millis() as f64;
-        let logs = Arc::try_unwrap(logger).unwrap_or_else(|_| JobLogger::new()).into_entries();
-        self.send_result(result, uploads, &backup_id, logs, duration_ms, physical.as_ref())
-            .await?;
-        Ok(())
+        }
     }
 
     async fn take_physical_backup(

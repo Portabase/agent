@@ -32,6 +32,7 @@ async fn create_config() -> (ContainerAsync<Redis>, DatabaseConfig) {
         volume_name: "".to_string(),
         container_name: None,
         options: std::collections::HashMap::new(),
+        hooks: None,
     };
 
     (container, config)

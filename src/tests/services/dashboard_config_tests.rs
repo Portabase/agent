@@ -42,6 +42,29 @@ fn merge_dashboard_wins_on_id_collision() {
     assert_eq!(merged.databases[0].name, "dash-a");
 }
 
+fn local_hooks() -> crate::services::config::Hooks {
+    crate::services::config::Hooks {
+        pre: Some(crate::services::config::HookCommand {
+            command: vec!["id".into()],
+            container: None,
+            user: None,
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn merge_keeps_local_hooks_when_dashboard_wins() {
+    let local = vec![DatabaseConfig {
+        hooks: Some(local_hooks()),
+        ..cfg("local-a", ID_A, "local-host")
+    }];
+    let dashboard = vec![cfg("dash-a", ID_A, "dash-host")];
+    let merged = merge(&local, &dashboard);
+    assert_eq!(merged.databases[0].host, "dash-host");
+    assert_eq!(merged.databases[0].hooks, Some(local_hooks()));
+}
+
 #[test]
 fn cache_roundtrips() {
     let dir = tempfile::tempdir().unwrap();
@@ -137,4 +160,14 @@ fn payload_method_omits_cluster_method_for_dashboard_managed_sources() {
     let cluster = physical_cluster_cfg();
     let ids = local_only_ids(&[cluster.clone()], &[cluster.clone()]);
     assert_eq!(payload_method(&cluster, &ids), None);
+}
+
+#[test]
+fn merge_drops_hooks_from_dashboard_only_databases() {
+    let dashboard = vec![DatabaseConfig {
+        hooks: Some(local_hooks()),
+        ..cfg("dash-b", ID_B, "dash-host")
+    }];
+    let merged = merge(&[], &dashboard);
+    assert_eq!(merged.databases[0].hooks, None);
 }

@@ -69,6 +69,7 @@ pub(crate) fn files_config(root: &Path, exclude: &[&str]) -> DatabaseConfig {
         volume_name: String::new(),
         container_name: None,
         options,
+        hooks: None,
     }
 }
 

@@ -64,6 +64,7 @@ fn make_config(host: String, port: u16, database: &str, generated_id: &str) -> D
         volume_name: "".to_string(),
         container_name: None,
         options: std::collections::HashMap::new(),
+        hooks: None,
     }
 }
 
