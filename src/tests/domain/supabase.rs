@@ -18,7 +18,7 @@ fn supabase_config(host: &str, port: u16, password: &str) -> DatabaseConfig {
         password: password.to_string(),
         port,
         host: host.to_string(),
-        generated_id: "1d8f3f62-7c3e-4b8f-a0a5-0f9c51b8e7d2".to_string(),
+        generated_id: uuid::Uuid::new_v4().to_string(),
         path: "".to_string(),
         max_packet_size: "".to_string(),
         volume_name: "".to_string(),
