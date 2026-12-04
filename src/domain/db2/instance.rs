@@ -8,6 +8,8 @@ use std::time::Instant;
 
 pub(crate) const ONLINE_BACKUP_NEEDS_ARCHIVE_LOGGING: &str = "SQL2413N";
 pub(crate) const CLP_WARNING_EXIT_CODE: i32 = 2;
+const DATABASE_IN_USE: &str = "SQL1035N";
+const DATABASE_IN_USE_ATTEMPTS: u32 = 10;
 
 pub(crate) fn identifier(value: &str, field: &str, database_name: &str) -> Result<String> {
     if !value.is_empty()
@@ -78,6 +80,8 @@ impl Db2Instance {
     }
 
     pub(crate) fn run_shell(&self, script: &str) -> Result<(Option<i32>, String)> {
+        let session = format!("{script}\nstatus=$?\ndb2 terminate > /dev/null 2>&1\nexit $status");
+        let script = session.as_str();
         let mut command = if self.running_as_root {
             let mut command = Command::new("su");
             if self.username.is_some() {
@@ -141,6 +145,34 @@ impl Db2Instance {
             (Some(0 | CLP_WARNING_EXIT_CODE), output) => Ok(output),
             (exit_code, output) => bail!("Db2 command failed ({exit_code:?}): {script}: {output}"),
         }
+    }
+
+    pub(crate) fn run_db2_command_when_free(
+        &self,
+        script: &str,
+        logger: &JobLogger,
+    ) -> Result<String> {
+        for attempt in 1..=DATABASE_IN_USE_ATTEMPTS {
+            match self.run_db2_command(script, logger)? {
+                (Some(0 | CLP_WARNING_EXIT_CODE), output) => return Ok(output),
+                (_, output)
+                    if output.contains(DATABASE_IN_USE) && attempt < DATABASE_IN_USE_ATTEMPTS =>
+                {
+                    logger.log(
+                        "info",
+                        format!(
+                            "{} is still in use, retrying in a few seconds",
+                            self.database
+                        ),
+                    );
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                }
+                (exit_code, output) => {
+                    bail!("Db2 command failed ({exit_code:?}): {script}: {output}")
+                }
+            }
+        }
+        unreachable!()
     }
 
     pub(crate) fn quiesce(&self, logger: &JobLogger) -> bool {

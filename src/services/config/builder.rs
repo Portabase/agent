@@ -91,8 +91,8 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
     if matches!(db.db_type, DbType::Files) {
         validate_files_options(&db.name, db.options.as_ref())?;
     }
-    if matches!(db.db_type, DbType::PostgresqlCluster) {
-        validate_cluster_options(&db.name, db.options.as_ref())?;
+    if matches!(db.db_type, DbType::PostgresqlCluster | DbType::Db2) {
+        validate_cluster_options(db.db_type.as_str(), &db.name, db.options.as_ref())?;
     }
     let max_packet_size = match db.db_type {
         DbType::Mysql | DbType::Mariadb => db.max_packet_size.unwrap_or_else(|| "512M".to_string()),

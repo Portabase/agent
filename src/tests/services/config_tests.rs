@@ -503,7 +503,7 @@ fn full_every_days_defaults_to_seven() {
 #[test]
 fn validate_cluster_options_rejects_unknown_method() {
     let options = options_map(r#"{ "method": "incremental" }"#);
-    let message = validate_cluster_options("x", Some(&options)).unwrap_err();
+    let message = validate_cluster_options("postgresql-cluster", "x", Some(&options)).unwrap_err();
     assert!(
         message.contains(r#"Unknown method "incremental" for postgresql-cluster source 'x' (expected archive or physical)"#),
         "{message}"
@@ -514,10 +514,10 @@ fn validate_cluster_options_rejects_unknown_method() {
 fn validate_cluster_options_rejects_bad_full_every_days() {
     for value in ["0", "-1", r#""7""#] {
         let options = options_map(&format!(r#"{{ "full_every_days": {value} }}"#));
-        let message = validate_cluster_options("x", Some(&options)).unwrap_err();
+        let message = validate_cluster_options("postgresql-cluster", "x", Some(&options)).unwrap_err();
         assert!(message.contains("Invalid full_every_days"), "{value}: {message}");
     }
-    assert!(validate_cluster_options("x", None).is_ok());
+    assert!(validate_cluster_options("postgresql-cluster", "x", None).is_ok());
 }
 
 #[test]
