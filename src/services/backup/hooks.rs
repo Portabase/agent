@@ -8,7 +8,7 @@ use bollard::models::ExecConfig;
 use futures::StreamExt;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 
 #[derive(Debug, Clone)]
 pub struct HookEnv {
@@ -125,11 +125,54 @@ pub async fn run_phase(
     }
 }
 
+/// Arguments may carry credentials, so labels name the program only.
 fn describe(phase: Phase, hook: &HookCommand) -> String {
-    let argv = hook.command.join(" ");
+    let program = hook.command.first().map(String::as_str).unwrap_or_default();
     match &hook.container {
-        Some(container) => format!("[hook:{}] docker exec {container}: {argv}", phase.as_str()),
-        None => format!("[hook:{}] {argv}", phase.as_str()),
+        Some(container) => format!(
+            "[hook:{}] docker exec {container}: {program}",
+            phase.as_str()
+        ),
+        None => format!("[hook:{}] {program}", phase.as_str()),
+    }
+}
+
+const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Callers keep reading past the cap so a noisy hook never blocks on a full pipe.
+#[derive(Default)]
+struct CappedOutput {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl CappedOutput {
+    fn push(&mut self, chunk: &[u8]) {
+        let room = MAX_OUTPUT_BYTES.saturating_sub(self.bytes.len());
+        self.bytes
+            .extend_from_slice(&chunk[..chunk.len().min(room)]);
+        self.truncated |= chunk.len() > room;
+    }
+
+    fn into_string(self) -> String {
+        let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
+        if self.truncated {
+            text.push_str("\n[hook output truncated]\n");
+        }
+        text
+    }
+}
+
+/// kill_on_drop only kills the direct child; a timed-out hook's children must die too.
+struct ProcessGroupGuard(Option<u32>);
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.0 {
+            // SAFETY: only sends a signal; the leader is unreaped, so pgid can't be reused.
+            unsafe { libc::killpg(pgid as libc::pid_t, libc::SIGKILL) };
+        }
     }
 }
 
@@ -150,7 +193,8 @@ async fn run_local(hook: &HookCommand, vars: &[(String, String)]) -> Result<Hook
         .iter()
         .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)));
 
-    let mut child = tokio::process::Command::new(program)
+    let mut command = tokio::process::Command::new(program);
+    command
         .args(args)
         .env_clear()
         .envs(passthrough)
@@ -158,34 +202,40 @@ async fn run_local(hook: &HookCommand, vars: &[(String, String)]) -> Result<Hook
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
         .spawn()
         .with_context(|| format!("failed to start {program}"))?;
+    // Declared after `child` so it drops first, while the leader is still unreaped.
+    let mut group = ProcessGroupGuard(child.id());
 
-    let mut stdout = BufReader::new(child.stdout.take().context("stdout not piped")?).lines();
-    let mut stderr = BufReader::new(child.stderr.take().context("stderr not piped")?).lines();
+    let mut stdout = child.stdout.take().context("stdout not piped")?;
+    let mut stderr = child.stderr.take().context("stderr not piped")?;
+    let (mut out_buf, mut err_buf) = ([0u8; 8192], [0u8; 8192]);
     let (mut stdout_done, mut stderr_done) = (false, false);
-    let mut output = String::new();
+    let mut output = CappedOutput::default();
     loop {
-        let (from_stdout, line) = tokio::select! {
-            line = stdout.next_line(), if !stdout_done => (true, line?),
-            line = stderr.next_line(), if !stderr_done => (false, line?),
+        tokio::select! {
+            n = stdout.read(&mut out_buf), if !stdout_done => match n? {
+                0 => stdout_done = true,
+                n => output.push(&out_buf[..n]),
+            },
+            n = stderr.read(&mut err_buf), if !stderr_done => match n? {
+                0 => stderr_done = true,
+                n => output.push(&err_buf[..n]),
+            },
             else => break,
-        };
-        match line {
-            Some(line) => {
-                output.push_str(&line);
-                output.push('\n');
-            }
-            None if from_stdout => stdout_done = true,
-            None => stderr_done = true,
         }
     }
 
     let status = child.wait().await.context("failed to wait for hook")?;
+    // A finished hook may have started background processes on purpose; keep them.
+    group.0 = None;
     Ok(HookOutput {
         exit_code: status.code().map(i64::from),
-        output,
+        output: output.into_string(),
     })
 }
 
@@ -210,7 +260,7 @@ async fn run_docker_exec(
         .await
         .with_context(|| format!("failed to create exec in container {container}"))?;
 
-    let mut output = String::new();
+    let mut output = CappedOutput::default();
     if let StartExecResults::Attached {
         output: mut stream, ..
     } = docker
@@ -219,7 +269,7 @@ async fn run_docker_exec(
         .with_context(|| format!("failed to start exec in container {container}"))?
     {
         while let Some(chunk) = stream.next().await {
-            output.push_str(&chunk.context("failed to read exec output")?.to_string());
+            output.push(&chunk.context("failed to read exec output")?.into_bytes());
         }
     }
 
@@ -229,6 +279,6 @@ async fn run_docker_exec(
         .context("failed to inspect exec")?;
     Ok(HookOutput {
         exit_code: inspect.exit_code,
-        output,
+        output: output.into_string(),
     })
 }

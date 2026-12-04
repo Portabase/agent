@@ -12,9 +12,27 @@ use crate::utils::common::BackupMethod;
 use crate::utils::locks::FileLock;
 
 use anyhow::{Result, anyhow};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 use tempfile::TempDir;
+
+static RUNNING_JOBS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+struct JobGuard(String);
+
+impl JobGuard {
+    fn try_acquire(generated_id: &str) -> Option<Self> {
+        let mut running = RUNNING_JOBS.lock().unwrap_or_else(PoisonError::into_inner);
+        running.insert(generated_id.to_string()).then(|| Self(generated_id.to_string()))
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        RUNNING_JOBS.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
+    }
+}
 
 fn base_result(db_cfg: &DatabaseConfig, status: JobStatus) -> BackupResult {
     BackupResult {
@@ -38,6 +56,9 @@ impl BackupService {
     ) -> Result<()> {
         let logger = Arc::new(JobLogger::new());
 
+        let Some(_job) = JobGuard::try_acquire(&generated_id) else {
+            anyhow::bail!("backup already running");
+        };
         if FileLock::is_locked(&generated_id).await? {
             anyhow::bail!("backup already running");
         }

@@ -14,7 +14,7 @@ pub fn merge(local: &[DatabaseConfig], dashboard: &[DatabaseConfig]) -> Database
         {
             *slot = DatabaseConfig { hooks: slot.hooks.take(), ..d.clone() };
         } else {
-            databases.push(d.clone());
+            databases.push(DatabaseConfig { hooks: None, ..d.clone() });
         }
     }
     DatabasesConfig { databases }
