@@ -320,6 +320,29 @@ fn build_config_rejects_missing_required_field() {
 }
 
 #[test]
+fn build_config_db2_needs_only_the_database() {
+    let input: InputDatabaseConfig = serde_json::from_str(
+        r#"{
+            "name": "db2",
+            "type": "db2",
+            "database": "TESTDB",
+            "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681",
+            "options": {"instance": "db2inst1"}
+        }"#,
+    )
+    .unwrap();
+    let cfg = build_config(input).unwrap();
+    assert_eq!(cfg.db_type.as_str(), "db2");
+    assert_eq!(cfg.database, "TESTDB");
+
+    let missing_database: InputDatabaseConfig = serde_json::from_str(
+        r#"{"name": "db2", "type": "db2", "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681"}"#,
+    )
+    .unwrap();
+    assert!(build_config(missing_database).unwrap_err().contains("database"));
+}
+
+#[test]
 fn load_optional_returns_empty_when_file_missing() {
     let service = ConfigService::new(test_context());
     let cfg = service.load_optional(Some("/nonexistent/path/does-not-exist.json"));
@@ -480,7 +503,7 @@ fn full_every_days_defaults_to_seven() {
 #[test]
 fn validate_cluster_options_rejects_unknown_method() {
     let options = options_map(r#"{ "method": "incremental" }"#);
-    let message = validate_cluster_options("x", Some(&options)).unwrap_err();
+    let message = validate_cluster_options("postgresql-cluster", "x", Some(&options)).unwrap_err();
     assert!(
         message.contains(r#"Unknown method "incremental" for postgresql-cluster source 'x' (expected archive or physical)"#),
         "{message}"
@@ -491,10 +514,10 @@ fn validate_cluster_options_rejects_unknown_method() {
 fn validate_cluster_options_rejects_bad_full_every_days() {
     for value in ["0", "-1", r#""7""#] {
         let options = options_map(&format!(r#"{{ "full_every_days": {value} }}"#));
-        let message = validate_cluster_options("x", Some(&options)).unwrap_err();
+        let message = validate_cluster_options("postgresql-cluster", "x", Some(&options)).unwrap_err();
         assert!(message.contains("Invalid full_every_days"), "{value}: {message}");
     }
-    assert!(validate_cluster_options("x", None).is_ok());
+    assert!(validate_cluster_options("postgresql-cluster", "x", None).is_ok());
 }
 
 #[test]

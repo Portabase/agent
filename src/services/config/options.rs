@@ -30,11 +30,11 @@ pub fn full_every_days(cfg: &DatabaseConfig) -> u32 {
         .unwrap_or(7)
 }
 
-pub fn validate_cluster_options(name: &str, options: Option<&HashMap<String, serde_json::Value>>) -> Result<(), String> {
+pub fn validate_cluster_options(source_type: &str, name: &str, options: Option<&HashMap<String, serde_json::Value>>) -> Result<(), String> {
     if let Some(method) = options.and_then(|options| options.get("method")) {
         if !method.as_str().is_some_and(|m| CLUSTER_METHODS.contains(&m)) {
             return Err(format!(
-                "Unknown method {method} for postgresql-cluster source '{}' (expected archive or physical)",
+                "Unknown method {method} for {source_type} source '{}' (expected archive or physical)",
                 name
             ));
         }
@@ -42,7 +42,7 @@ pub fn validate_cluster_options(name: &str, options: Option<&HashMap<String, ser
     if let Some(days) = options.and_then(|options| options.get("full_every_days")) {
         if !days.as_u64().is_some_and(|days| (1..=u32::MAX as u64).contains(&days)) {
             return Err(format!(
-                "Invalid full_every_days {days} for postgresql-cluster source '{}' (expected a whole number >= 1)",
+                "Invalid full_every_days {days} for {source_type} source '{}' (expected a whole number >= 1)",
                 name
             ));
         }
