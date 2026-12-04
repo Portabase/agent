@@ -1,3 +1,4 @@
+use crate::domain::files::platform::is_root;
 use crate::services::backup::logger::JobLogger;
 use crate::services::config::DatabaseConfig;
 use anyhow::{Context, Result, bail};
@@ -65,7 +66,7 @@ impl Db2Instance {
                 .then(|| identifier(&cfg.username, "username", &cfg.name))
                 .transpose()?,
             password: cfg.password.clone(),
-            running_as_root: unsafe { libc::geteuid() } == 0,
+            running_as_root: is_root(),
         })
     }
 
@@ -79,14 +80,10 @@ impl Db2Instance {
     pub(crate) fn run_shell(&self, script: &str) -> Result<(Option<i32>, String)> {
         let mut command = if self.running_as_root {
             let mut command = Command::new("su");
-            command.args([
-                "--whitelist-environment",
-                PASSWORD_VARIABLE,
-                "-",
-                &self.instance_owner,
-                "-c",
-                script,
-            ]);
+            if self.username.is_some() {
+                command.args(["--whitelist-environment", PASSWORD_VARIABLE]);
+            }
+            command.args(["-", &self.instance_owner, "-c", script]);
             command
         } else {
             let mut command = Command::new("sh");
