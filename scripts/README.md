@@ -44,6 +44,16 @@ docker exec -it db-sqlite sqlite3 /workspace/data/app.db "SELECT name FROM sqlit
 ```bash
 docker compose -f docker-compose.test.yml run agent-test bash -c "cargo clean && cargo test" 
 ```
+## IBM Db2
+
+```bash
+docker compose -f docker-compose.databases.yml up -d db-db2   # first start takes a few minutes ("Setup has completed.")
+just seed-db2
+just test-db2
+```
+
+The agent backs up Db2 with the `db2` command line processor of the Db2 server, so it must run on that server (`rust-dev` cannot reach `db-db2` this way). `just seed-db2` fills `TESTDB` (archive logging, online backups) and creates `CIRCDB` (circular logging, offline backups) with `customers`, `orders` and the view `customer_totals`. `Test database - IBM Db2` in `databases.json` only answers when the agent runs inside `db-db2`; from `rust-dev` it shows as unreachable. `just test-db2` builds the tests as a static binary, copies it into `db-db2` and runs the Db2 tests as root (the agent switches to `db2inst1`): `TESTDB` with `username`/`password` (`db2inst1`/`changeme`), `CIRCDB` with operating system authentication only. Each run backs up, restores in place and restores into a new database `PBCOPY`.
+
 ## Supabase
 
 ```bash

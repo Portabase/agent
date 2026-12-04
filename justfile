@@ -73,6 +73,21 @@ seed-mssql:
     docker exec -i rust-dev sqlcmd -S "db-mssql,1433" -U sa -P "$MSSQL_SA_PASSWORD" -N disable -i /app/scripts/mssql/seed.sql
     echo "Done"
 
+seed-db2:
+    echo "Seeding Db2 TESTDB (archive logging) and CIRCDB (circular logging)..."
+    docker cp ./scripts/db2/seed.sql db-db2:/tmp/portabase-seed.sql
+    docker exec db-db2 su - db2inst1 -c "db2 list db directory | grep -q CIRCDB || db2 create database CIRCDB"
+    docker exec db-db2 su - db2inst1 -c "db2 connect to TESTDB > /dev/null && db2 -tvf /tmp/portabase-seed.sql"
+    docker exec db-db2 su - db2inst1 -c "db2 connect to CIRCDB > /dev/null && db2 -tvf /tmp/portabase-seed.sql"
+    echo "Done"
+
+# Db2 runs on the agent's Db2 server: the tests run inside db-db2 as a static (musl) binary.
+test-db2:
+    docker run --rm -v "$PWD":/src:ro -v "$PWD/target/musl":/target -w /src -e CARGO_TARGET_DIR=/target rust:1.98 sh -c 'apt-get update -qq && apt-get install -y -qq musl-tools cmake > /dev/null && rustup target add x86_64-unknown-linux-musl > /dev/null && cargo test --no-run --target x86_64-unknown-linux-musl --bin app 2>&1 | sed -n "s|.*Executable unittests src/main.rs (\(.*\))|\1|p" | xargs -I{} cp {} /target/agent-tests'
+    docker cp ./target/musl/agent-tests db-db2:/tmp/agent-tests
+    docker exec -e DB2_TEST_DATABASE=TESTDB -e DB2_TEST_PASSWORD=changeme -e APP_ENV=test -e EDGE_KEY= -w /tmp db-db2 /tmp/agent-tests tests::domain::db2 --test-threads=1
+    docker exec -e DB2_TEST_DATABASE=CIRCDB -e APP_ENV=test -e EDGE_KEY= -w /tmp db-db2 /tmp/agent-tests tests::domain::db2 --test-threads=1
+
 seed-supabase:
     echo "Seeding Supabase..."
     docker exec -i -e PGPASSWORD=changeme db-supabase psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 < ./scripts/supabase/seed.sql
@@ -87,6 +102,7 @@ seed-all:
     just seed-mongo
     just seed-firebird
     just seed-mssql
+    just seed-db2
     just seed-supabase
 
 test:

@@ -111,6 +111,15 @@ host = "db-mssql"
 generated_id = "16706125-ff7e-4c97-8c83-0adeff214682"
 
 [[databases]]
+name = "Test database - IBM Db2"
+database = "TESTDB"
+type = "db2"
+username = "db2inst1"
+password = "changeme"
+generated_id = "db200000-0000-4000-8000-000000000001"
+options = { instance = "db2inst1" }
+
+[[databases]]
 name = "Test database - Supabase"
 database = "postgres"
 type = "supabase"
