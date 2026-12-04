@@ -88,6 +88,11 @@ test-db2:
     docker exec -e DB2_TEST_DATABASE=TESTDB -e DB2_TEST_PASSWORD=changeme -e APP_ENV=test -e EDGE_KEY= -w /tmp db-db2 /tmp/agent-tests tests::domain::db2 --test-threads=1
     docker exec -e DB2_TEST_DATABASE=CIRCDB -e APP_ENV=test -e EDGE_KEY= -w /tmp db-db2 /tmp/agent-tests tests::domain::db2 --test-threads=1
 
+seed-supabase:
+    echo "Seeding Supabase..."
+    docker exec -i -e PGPASSWORD=changeme db-supabase psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 < ./scripts/supabase/seed.sql
+    echo "Done"
+
 seed-all:
     just seed-mongo
     just seed-mysql
@@ -98,6 +103,7 @@ seed-all:
     just seed-firebird
     just seed-mssql
     just seed-db2
+    just seed-supabase
 
 test:
     echo "Build test image (with grcov included)"

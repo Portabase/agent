@@ -12,6 +12,7 @@ use crate::domain::firebird::database::FirebirdDatabase;
 use crate::domain::mariadb::database::MariaDBDatabase;
 use crate::domain::mssql::database::MssqlDatabase;
 use crate::domain::db2::database::Db2Database;
+use crate::domain::supabase::database::SupabaseDatabase;
 use crate::services::backup::logger::JobLogger;
 use crate::services::config::{DatabaseConfig, DbType};
 use anyhow::Result;
@@ -47,6 +48,7 @@ impl DatabaseFactory {
             DbType::DockerVolume => Arc::new(DockerVolumeDatabase::new(cfg)),
             DbType::Files => Arc::new(FilesDatabase::new(cfg)),
             DbType::Db2 => Arc::new(Db2Database::new(cfg)),
+            DbType::Supabase => Arc::new(SupabaseDatabase::new(cfg)),
         }
     }
 
@@ -68,6 +70,7 @@ impl DatabaseFactory {
             DbType::DockerVolume => Arc::new(DockerVolumeDatabase::new(cfg)),
             DbType::Files => Arc::new(FilesDatabase::new(cfg)),
             DbType::Db2 => Arc::new(Db2Database::new(cfg)),
+            DbType::Supabase => Arc::new(SupabaseDatabase::new(cfg)),
         }
     }
 }

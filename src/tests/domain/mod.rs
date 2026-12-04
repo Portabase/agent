@@ -8,5 +8,6 @@ mod valkey;
 mod firebird;
 mod mssql;
 mod db2;
+mod supabase;
 mod docker_volume;
 pub(crate) mod files;

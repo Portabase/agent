@@ -343,6 +343,31 @@ fn build_config_db2_needs_only_the_database() {
 }
 
 #[test]
+fn build_config_supabase_defaults_to_the_postgres_database_and_needs_a_password() {
+    let input: InputDatabaseConfig = serde_json::from_str(
+        r#"{
+            "name": "supabase",
+            "type": "supabase",
+            "username": "postgres.abcdefghijklmnop",
+            "password": "secret",
+            "host": "aws-0-eu-west-3.pooler.supabase.com",
+            "port": 5432,
+            "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681"
+        }"#,
+    )
+    .unwrap();
+    let cfg = build_config(input).unwrap();
+    assert_eq!(cfg.db_type.as_str(), "supabase");
+    assert_eq!(cfg.database, "postgres");
+
+    let without_password: InputDatabaseConfig = serde_json::from_str(
+        r#"{"name": "supabase", "type": "supabase", "username": "postgres", "host": "db", "port": 5432, "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681"}"#,
+    )
+    .unwrap();
+    assert!(build_config(without_password).unwrap_err().contains("password"));
+}
+
+#[test]
 fn load_optional_returns_empty_when_file_missing() {
     let service = ConfigService::new(test_context());
     let cfg = service.load_optional(Some("/nonexistent/path/does-not-exist.json"));

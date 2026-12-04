@@ -19,6 +19,7 @@ pub enum DbType {
     DockerVolume,
     Files,
     Db2,
+    Supabase,
 }
 
 impl DbType {
@@ -36,6 +37,7 @@ impl DbType {
             DbType::Mssql => "mssql",
             DbType::DockerVolume => "docker-volume",
             DbType::Db2 => "db2",
+            DbType::Supabase => "supabase",
             DbType::Files => "files",
         }
     }
