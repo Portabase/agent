@@ -93,7 +93,7 @@ async fn provider_uploads_a_backup_that_reads_back_identically() {
             backup_result(&file),
             BackupMethod::Automatic,
             &storage_for(&endpoint, BUCKET),
-            Some(false),
+            None,
             "backup-storage-1",
         )
         .await;
@@ -128,7 +128,7 @@ async fn provider_reports_failure_for_a_missing_bucket() {
             backup_result(&file),
             BackupMethod::Automatic,
             &storage_for(&endpoint, "does-not-exist"),
-            Some(false),
+            None,
             "backup-storage-1",
         )
         .await;

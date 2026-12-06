@@ -339,6 +339,7 @@ fn upload_status_sends_stats_only_when_set() {
         size: 3,
         backup_id: "b".into(),
         stats,
+        encryption_key: None,
     };
     let sync = SyncStats { transfers: 2, deletes: 1, replica_bytes: Some(8), ..Default::default() };
     let with = serde_json::to_value(request(Some(sync.report()))).unwrap();

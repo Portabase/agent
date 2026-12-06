@@ -840,7 +840,7 @@ async fn encrypted_chain_restores() {
     let server = MockServer::start().await;
     let mut files = Vec::new();
     for (index, bundle) in bundles[..2].iter().enumerate() {
-        let encrypted = encrypt_file_stream_gcm(bundle.clone(), master_key_b64.clone())
+        let encrypted = encrypt_file_stream_gcm(bundle.clone(), crate::utils::edge_key::EncryptionKey { key_b64: master_key_b64.clone(), kid: None })
             .await
             .unwrap()
             .map(|chunk| chunk.unwrap().to_vec())

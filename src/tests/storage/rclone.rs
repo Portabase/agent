@@ -451,7 +451,7 @@ async fn provider_uploads_an_unencrypted_backup_to_minio() {
             },
             BackupMethod::Automatic,
             &storage,
-            Some(false),
+            None,
             "backup-storage-1",
         )
         .await;
@@ -491,7 +491,7 @@ async fn provider_refuses_a_blocked_backend_without_spawning_rclone() {
             },
             BackupMethod::Automatic,
             &storage,
-            Some(false),
+            None,
             "backup-storage-1",
         )
         .await;

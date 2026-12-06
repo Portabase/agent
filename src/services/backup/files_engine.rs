@@ -161,7 +161,7 @@ pub(crate) async fn one_storage(
             logger.log("error", format!("{} to storage {} failed: {e:#}", engine.label(), storage.id));
             if let Err(err) = ctx
                 .api
-                .backup_upload_status(agent_id, cfg.generated_id.clone(), backup_storage_id, "failed", String::new(), 0u64, backup_id)
+                .backup_upload_status(agent_id, cfg.generated_id.clone(), backup_storage_id, "failed", String::new(), 0u64, backup_id, None)
                 .await
             {
                 logger.log("error", format!("Failed-status update failed for {}: {err}", storage.id));
