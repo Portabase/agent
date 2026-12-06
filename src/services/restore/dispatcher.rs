@@ -48,6 +48,7 @@ impl RestoreService {
         };
 
         let expected_size = db.data.restore.size.clone();
+        let decryption_key = db.data.restore.key_b64.clone();
 
         let service = Self {
             ctx: self.ctx.clone(),
@@ -57,7 +58,7 @@ impl RestoreService {
 
         tokio::spawn(async move {
             if let Err(e) = service
-                .execute_restore(db_cfg, file_to_restore, expected_size)
+                .execute_restore(db_cfg, file_to_restore, expected_size, decryption_key)
                 .await
             {
                 error!("Restore failed: {}", e);

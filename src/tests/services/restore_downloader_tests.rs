@@ -115,7 +115,7 @@ async fn a_restore_whose_download_fails_is_reported_as_failed_with_its_logs() {
     let service = RestoreService::new(Arc::new(ctx));
     let url = format!("{}/backups/archive.tar.gz", server.uri());
 
-    service.execute_restore(config, url, None).await.unwrap();
+    service.execute_restore(config, url, None, None).await.unwrap();
 
     let requests = server.received_requests().await.unwrap();
     let report: Value = requests

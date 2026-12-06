@@ -17,6 +17,7 @@ impl RestoreService {
         cfg: DatabaseConfig,
         file_url: String,
         expected_size: Option<String>,
+        decryption_key: Option<String>,
     ) -> Result<()> {
         let logger = Arc::new(JobLogger::new());
         let start = Instant::now();
@@ -35,7 +36,7 @@ impl RestoreService {
                 .await?;
 
             let backup_file = self
-                .prepare_archive(downloaded, tmp_path, &cfg.db_type, Arc::clone(&logger))
+                .prepare_archive(downloaded, tmp_path, &cfg.db_type, Arc::clone(&logger), decryption_key)
                 .await?;
 
             self.run_restore(cfg, backup_file, Arc::clone(&logger)).await
