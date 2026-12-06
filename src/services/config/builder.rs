@@ -26,11 +26,12 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         | DbType::PostgresqlCluster
         | DbType::Mysql
         | DbType::Mariadb
-        | DbType::Mssql => required(&db.username, &db.name, "username")?,
+        | DbType::Mssql
+        | DbType::Supabase => required(&db.username, &db.name, "username")?,
         _ => optional(&db.username),
     };
     let password = match db.db_type {
-        DbType::Mysql | DbType::Mariadb | DbType::Mssql => {
+        DbType::Mysql | DbType::Mariadb | DbType::Mssql | DbType::Supabase => {
             required(&db.password, &db.name, "password")?
         }
         _ => optional(&db.password),
@@ -44,8 +45,9 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         | DbType::Redis
         | DbType::Firebird
         | DbType::Valkey
-        | DbType::Mssql => required(&db.host, &db.name, "host")?,
-        DbType::Sqlite | DbType::DockerVolume | DbType::Files => optional(&db.host),
+        | DbType::Mssql
+        | DbType::Supabase => required(&db.host, &db.name, "host")?,
+        DbType::Sqlite | DbType::DockerVolume | DbType::Files | DbType::Db2 => optional(&db.host),
     };
 
     let port = match db.db_type {
@@ -56,8 +58,9 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         | DbType::Redis
         | DbType::Firebird
         | DbType::Valkey
-        | DbType::Mssql => required(&db.port, &db.name, "port")?,
-        DbType::MongoDB | DbType::Sqlite | DbType::DockerVolume | DbType::Files => {
+        | DbType::Mssql
+        | DbType::Supabase => required(&db.port, &db.name, "port")?,
+        DbType::MongoDB | DbType::Sqlite | DbType::DockerVolume | DbType::Files | DbType::Db2 => {
             db.port.unwrap_or(0)
         }
     };
@@ -66,7 +69,7 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
         DbType::Sqlite | DbType::Redis | DbType::Valkey | DbType::DockerVolume | DbType::Files => {
             optional(&db.database)
         }
-        DbType::PostgresqlCluster => db
+        DbType::PostgresqlCluster | DbType::Supabase => db
             .database
             .clone()
             .unwrap_or_else(|| "postgres".to_string()),
@@ -89,8 +92,8 @@ pub fn build_config(db: InputDatabaseConfig) -> Result<DatabaseConfig, String> {
     if matches!(db.db_type, DbType::Files) {
         validate_files_options(&db.name, db.options.as_ref())?;
     }
-    if matches!(db.db_type, DbType::PostgresqlCluster) {
-        validate_cluster_options(&db.name, db.options.as_ref())?;
+    if matches!(db.db_type, DbType::PostgresqlCluster | DbType::Db2) {
+        validate_cluster_options(db.db_type.as_str(), &db.name, db.options.as_ref())?;
     }
     let max_packet_size = match db.db_type {
         DbType::Mysql | DbType::Mariadb => db.max_packet_size.unwrap_or_else(|| "512M".to_string()),

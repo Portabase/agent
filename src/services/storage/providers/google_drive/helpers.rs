@@ -257,6 +257,8 @@ async fn create_folder(
         .ok_or_else(|| anyhow!("No id returned after folder creation"))
 }
 
+static FOLDER_PATH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) async fn ensure_folder_path_at(
     client: &Client,
     api_base: &str,
@@ -264,6 +266,7 @@ pub(crate) async fn ensure_folder_path_at(
     root_id: &str,
     path_parts: &[&str],
 ) -> Result<String> {
+    let _folder_path_guard = FOLDER_PATH_LOCK.lock().await;
     let mut parent_id = root_id.to_string();
 
     for &name in path_parts {
