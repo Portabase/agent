@@ -21,6 +21,7 @@ impl PostgresDatabase {
 
     fn build_env(&self) -> HashMap<String, String> {
         let mut envs = std::env::vars().collect::<HashMap<_, _>>();
+        envs.extend(crate::domain::postgres::tls::libpq_env(&self.cfg));
         envs.insert("PGPASSWORD".to_string(), self.cfg.password.to_string());
         envs
     }

@@ -3,7 +3,10 @@ use crate::services::config::DatabaseConfig;
 use crate::settings::CONFIG;
 use anyhow::Result;
 use std::path::Path;
-use tokio_postgres::{Client, Config, NoTls};
+use super::tls::{SslMode, client_config, ssl_mode};
+use rustls_tokio_postgres::MakeRustlsConnect;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_postgres::{Client, Config, Connection, NoTls};
 use tracing::{error, info};
 
 pub async fn connect(cfg: &DatabaseConfig) -> Result<Client> {
@@ -17,13 +20,30 @@ pub async fn connect(cfg: &DatabaseConfig) -> Result<Client> {
         .password(&cfg.password)
         .dbname(&cfg.database);
 
-    let (client, connection) = config.connect(NoTls).await?;
+    let mode = ssl_mode(cfg)?;
+    if mode == SslMode::Disable {
+        return Ok(drive(config.connect(NoTls).await?));
+    }
+    config.ssl_mode(if mode == SslMode::Prefer {
+        tokio_postgres::config::SslMode::Prefer
+    } else {
+        tokio_postgres::config::SslMode::Require
+    });
+    let tls = MakeRustlsConnect::new(client_config(cfg, mode)?);
+    Ok(drive(config.connect(tls).await?))
+}
+
+fn drive<S, T>((client, connection): (Client, Connection<S, T>)) -> Client
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     tokio::spawn(async move {
         if let Err(e) = connection.await {
             error!("Postgres connection error: {}", e);
         }
     });
-    Ok(client)
+    client
 }
 
 pub async fn server_version(cfg: &DatabaseConfig) -> Result<String> {
