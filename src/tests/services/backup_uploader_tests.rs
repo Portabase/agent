@@ -28,6 +28,7 @@ pub(crate) fn ctx_pointing_at(base_url: String) -> Context {
             master_key_b64: String::new(),
         },
         api: ApiClient::new(base_url),
+        backup_keys: Default::default(),
     }
 }
 
@@ -160,6 +161,7 @@ async fn a_failing_upload_is_retried_until_it_succeeds() {
             master_key_b64: String::new(),
         },
         api: ApiClient::new(server.uri()),
+        backup_keys: Default::default(),
     };
 
     let service = BackupService::new(Arc::new(ctx));

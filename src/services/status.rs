@@ -8,6 +8,7 @@ use crate::services::api::models::agent::status::DatabaseStorage;
 use crate::services::api::models::agent::status::PingResult;
 use crate::services::config::{build_config, cluster_method, files_method, DatabaseConfig, DbType, InputDatabaseConfig};
 use crate::settings::CONFIG;
+use crate::utils::edge_key::BackupKeys;
 use crate::utils::file::decrypt_json_gcm;
 use futures::future::try_join_all;
 use reqwest::Client;
@@ -47,6 +48,32 @@ fn decrypt_storage(ciphertext: &str, master_key_b64: &str, what: &str) -> Result
 pub fn resolve_restore_storage(status: &mut DatabaseStatus, master_key_b64: &str) -> Result<(), String> {
     if let Some(ciphertext) = status.data.restore.storage_ciphertext.clone() {
         status.data.restore.storage = decrypt_storage(&ciphertext, master_key_b64, "restore")?;
+    }
+    Ok(())
+}
+
+pub fn resolve_backup_keys(status: &DatabaseStatus, edge_key_b64: &str) -> Result<Option<BackupKeys>, String> {
+    let Some(ciphertext) = status.keys_ciphertext.as_deref() else {
+        return Ok(None);
+    };
+    let plaintext = decrypt_json_gcm(ciphertext, edge_key_b64).map_err(|e| format!("Failed to decrypt backup keys: {e}"))?;
+    serde_json::from_slice(&plaintext).map(Some).map_err(|e| format!("Failed to parse backup keys: {e}"))
+}
+
+fn decrypt_key(ciphertext: &str, edge_key_b64: &str) -> Result<String, String> {
+    let plaintext = decrypt_json_gcm(ciphertext, edge_key_b64).map_err(|e| format!("Failed to decrypt restore key: {e}"))?;
+    serde_json::from_slice(&plaintext).map_err(|e| format!("Failed to parse restore key: {e}"))
+}
+
+pub fn resolve_restore_keys(status: &mut DatabaseStatus, edge_key_b64: &str) -> Result<(), String> {
+    let restore = &mut status.data.restore;
+    if let Some(ciphertext) = restore.key_ciphertext.as_deref() {
+        restore.key_b64 = Some(decrypt_key(ciphertext, edge_key_b64)?);
+    }
+    for file in restore.files.iter_mut() {
+        if let Some(ciphertext) = file.key_ciphertext.as_deref() {
+            file.key_b64 = Some(decrypt_key(ciphertext, edge_key_b64)?);
+        }
     }
     Ok(())
 }
@@ -123,6 +150,18 @@ impl StatusService {
             }
             if let Err(e) = resolve_restore_storage(db, &edge_key.master_key_b64) {
                 tracing::warn!("Snapshot restore storage unreadable for {}: {e}", db.generated_id);
+            }
+            if let Err(e) = resolve_restore_keys(db, &edge_key.master_key_b64) {
+                tracing::warn!("Restore keys unreadable for {}: {e}", db.generated_id);
+            }
+            match resolve_backup_keys(db, &edge_key.master_key_b64) {
+                Ok(Some(keys)) => {
+                    if let Ok(mut map) = self.ctx.backup_keys.write() {
+                        map.insert(db.generated_id.clone(), keys);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("Backup keys unreadable for {}: {e}", db.generated_id),
             }
         }
         Ok(result)

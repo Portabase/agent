@@ -395,6 +395,7 @@ fn test_context() -> Arc<Context> {
             master_key_b64: String::new(),
         },
         api: ApiClient::new(String::new()),
+        backup_keys: Default::default(),
     })
 }
 
