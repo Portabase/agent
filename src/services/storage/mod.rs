@@ -26,7 +26,7 @@ pub trait StorageProvider: Send + Sync {
         result: BackupResult,
         method: BackupMethod,
         config: &DatabaseStorage,
-        encrypt: Option<bool>,
+        encryption: Option<crate::utils::edge_key::EncryptionKey>,
         backup_storage_id: &str,
     ) -> UploadResult;
 }

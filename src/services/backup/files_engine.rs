@@ -2,7 +2,7 @@ use super::logger::JobLogger;
 use super::models::UploadResult;
 use crate::core::context::Context as CoreContext;
 use crate::domain::files::restic::backup::snapshot;
-use crate::domain::files::restic::repo::ResticRepo;
+use crate::domain::files::restic::repo::{ResticRepo, fallback_passwords};
 use crate::domain::files::sync::backup::{replica_path, replicate};
 use crate::domain::files::sync::rclone::Mode;
 use crate::services::api::models::agent::status::DatabaseStorage;
@@ -84,7 +84,8 @@ async fn transfer(
 ) -> Result<Transfer> {
     match engine {
         FilesEngine::Restic => {
-            let repo = ResticRepo::open(storage, &cfg.generated_id, &ctx.edge_key)?;
+            let mut repo = ResticRepo::open(storage, &cfg.generated_id, &ctx)?;
+            repo.unlock(&fallback_passwords(&ctx, &cfg.generated_id)?, logger).await?;
             let summary = snapshot(&repo, cfg, backup_storage_id, logger).await?;
             Ok(Transfer {
                 size: summary.data_added_packed,
@@ -161,7 +162,7 @@ pub(crate) async fn one_storage(
             logger.log("error", format!("{} to storage {} failed: {e:#}", engine.label(), storage.id));
             if let Err(err) = ctx
                 .api
-                .backup_upload_status(agent_id, cfg.generated_id.clone(), backup_storage_id, "failed", String::new(), 0u64, backup_id)
+                .backup_upload_status(agent_id, cfg.generated_id.clone(), backup_storage_id, "failed", String::new(), 0u64, backup_id, None)
                 .await
             {
                 logger.log("error", format!("Failed-status update failed for {}: {err}", storage.id));

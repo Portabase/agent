@@ -1,3 +1,4 @@
+use crate::utils::edge_key::EncryptionKey;
 pub mod helpers;
 pub mod models;
 
@@ -31,11 +32,11 @@ fn failed(storage_id: &str, error: impl ToString, total_size: Option<u64>) -> Up
 impl StorageProvider for SftpProvider {
     async fn upload(
         &self,
-        ctx: Arc<Context>,
+        _ctx: Arc<Context>,
         result: BackupResult,
         _method: BackupMethod,
         storage: &DatabaseStorage,
-        encrypt: Option<bool>,
+        encryption: Option<EncryptionKey>,
         _backup_storage_id: &str,
     ) -> UploadResult {
         let storage_id = storage.id.clone();
@@ -62,9 +63,9 @@ impl StorageProvider for SftpProvider {
             }
         };
 
-        let encrypt = encrypt.unwrap_or(false);
+        let encrypt = encryption.is_some();
 
-        let upload = match build_stream(&file_path, encrypt, &ctx.edge_key.master_key_b64).await {
+        let upload = match build_stream(&file_path, encryption.as_ref()).await {
             Ok(u) => u,
             Err(e) => {
                 error!("Stream build failed: {}", e);

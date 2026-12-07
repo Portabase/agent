@@ -42,6 +42,7 @@ async fn a_failing_download_is_retried_until_it_succeeds() {
             master_key_b64: String::new(),
         },
         api: ApiClient::new(server.uri()),
+        backup_keys: Default::default(),
     };
 
     let service = RestoreService::new(Arc::new(ctx));
@@ -92,6 +93,7 @@ async fn a_restore_whose_download_fails_is_reported_as_failed_with_its_logs() {
             master_key_b64: String::new(),
         },
         api: ApiClient::new(server.uri()),
+        backup_keys: Default::default(),
     };
 
     let config = DatabaseConfig {
@@ -113,7 +115,7 @@ async fn a_restore_whose_download_fails_is_reported_as_failed_with_its_logs() {
     let service = RestoreService::new(Arc::new(ctx));
     let url = format!("{}/backups/archive.tar.gz", server.uri());
 
-    service.execute_restore(config, url, None).await.unwrap();
+    service.execute_restore(config, url, None, None).await.unwrap();
 
     let requests = server.received_requests().await.unwrap();
     let report: Value = requests

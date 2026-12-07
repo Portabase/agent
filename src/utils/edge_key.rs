@@ -17,6 +17,20 @@ pub struct EdgeKey {
     pub master_key_b64: String,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct BackupKeys {
+    #[serde(rename = "backupKey")]
+    pub backup_key_b64: String,
+    #[serde(rename = "resticFallback", default)]
+    pub restic_fallback: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncryptionKey {
+    pub key_b64: String,
+    pub kid: Option<String>,
+}
+
 #[derive(Debug, Error)]
 #[allow(dead_code)]
 pub enum EdgeKeyError {

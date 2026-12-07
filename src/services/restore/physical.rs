@@ -89,7 +89,7 @@ impl RestoreService {
         rebuild(&bundles, restore_root, generated_id, logger).await
     }
 
-    async fn download_chain(
+    pub(crate) async fn download_chain(
         &self,
         files: Vec<RestoreFile>,
         download_dir: &Path,
@@ -111,7 +111,7 @@ impl RestoreService {
                 decrypt_file_stream_gcm(
                     downloaded.clone(),
                     decrypted.clone(),
-                    self.ctx.edge_key.master_key_b64.clone(),
+                    file.key_b64.clone().unwrap_or_else(|| self.ctx.edge_key.master_key_b64.clone()),
                 )
                 .await
                 .with_context(|| format!("could not decrypt {}", downloaded.display()))?;

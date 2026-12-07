@@ -3,7 +3,7 @@ use crate::services::api::models::agent::status::DatabaseStorage;
 use crate::services::backup::models::{BackupResult, UploadResult};
 use crate::services::storage::StorageProvider;
 use crate::utils::common::BackupMethod;
-use crate::utils::edge_key::derive_key;
+use crate::utils::edge_key::{EncryptionKey, derive_key};
 use crate::utils::file::{full_file_name, full_file_path};
 use crate::utils::stream::build_stream;
 use crate::utils::tus::upload_to_tus_stream_with_headers;
@@ -30,7 +30,7 @@ impl StorageProvider for LocalProvider {
         result: BackupResult,
         method: BackupMethod,
         storage: &DatabaseStorage,
-        encrypt: Option<bool>,
+        encryption: Option<EncryptionKey>,
         backup_storage_id: &str,
     ) -> UploadResult {
         let Some(file_path) = result.backup_file else {
@@ -43,7 +43,7 @@ impl StorageProvider for LocalProvider {
             };
         };
 
-        let encrypt = encrypt.unwrap_or(false);
+        let encrypt = encryption.is_some();
 
         let file_name = full_file_name(encrypt);
         let remote_file_path = full_file_path(&file_name, storage.folder_name.as_deref());
@@ -62,7 +62,7 @@ impl StorageProvider for LocalProvider {
             }
         };
 
-        let upload = match build_stream(&file_path, encrypt, &ctx.edge_key.master_key_b64).await {
+        let upload = match build_stream(&file_path, encryption.as_ref()).await {
             Ok(u) => u,
             Err(e) => {
                 error!("Stream build failed: {}", e);

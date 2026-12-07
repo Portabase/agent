@@ -7,6 +7,8 @@ use tokio::fs::File;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use uuid::Uuid;
 
+use crate::utils::edge_key::EncryptionKey;
+
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::Engine;
@@ -65,14 +67,16 @@ struct FileHeader {
     cipher: String,
     chunk_size: usize,
     base_nonce: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kid: Option<String>,
 }
 
 pub async fn encrypt_file_stream_gcm(
     file_path: PathBuf,
-    master_key_b64: String,
+    encryption: EncryptionKey,
 ) -> Result<impl Stream<Item = Result<Bytes>> + Send + 'static> {
     let master_key_bytes = general_purpose::STANDARD
-        .decode(master_key_b64)
+        .decode(&encryption.key_b64)
         .map_err(|_| anyhow::anyhow!("Invalid base64"))?;
 
     let (tx, rx) = mpsc::channel(8);
@@ -93,6 +97,7 @@ pub async fn encrypt_file_stream_gcm(
             cipher: "AES-256-GCM".to_string(),
             chunk_size: CHUNK_SIZE,
             base_nonce: base_nonce.to_vec(),
+            kid: encryption.kid,
         };
         let header_json = serde_json::to_string(&header).unwrap();
         tx.send(Ok(Bytes::from(header_json + "\n"))).await.unwrap();

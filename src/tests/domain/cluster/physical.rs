@@ -525,6 +525,7 @@ fn api_context(server: &MockServer, master_key_b64: String) -> Arc<Context> {
             master_key_b64,
         },
         api: ApiClient::new(server.uri()),
+        backup_keys: Default::default(),
     })
 }
 
@@ -581,6 +582,8 @@ async fn restore_refuses_without_restore_path() {
     let files = vec![RestoreFile {
         url: format!("{}/never/{GENERATED_ID}.tar.gz", server.uri()),
         size: None,
+        key_ciphertext: None,
+        key_b64: None,
     }];
     service.execute_physical_restore(cfg, files).await.unwrap();
 
@@ -837,7 +840,7 @@ async fn encrypted_chain_restores() {
     let server = MockServer::start().await;
     let mut files = Vec::new();
     for (index, bundle) in bundles[..2].iter().enumerate() {
-        let encrypted = encrypt_file_stream_gcm(bundle.clone(), master_key_b64.clone())
+        let encrypted = encrypt_file_stream_gcm(bundle.clone(), crate::utils::edge_key::EncryptionKey { key_b64: master_key_b64.clone(), kid: None })
             .await
             .unwrap()
             .map(|chunk| chunk.unwrap().to_vec())
@@ -854,6 +857,8 @@ async fn encrypted_chain_restores() {
         files.push(RestoreFile {
             url: format!("{}{file_path}", server.uri()),
             size: Some(encrypted.len().to_string()),
+            key_ciphertext: None,
+            key_b64: None,
         });
     }
 

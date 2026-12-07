@@ -80,7 +80,7 @@ async fn encrypted_dump_uploaded_to_drive_decrypts_back() {
         .map(|index| (index % 253) as u8)
         .collect();
     std::fs::write(&dump_path, &plaintext).unwrap();
-    let upload = build_stream(&dump_path, true, &MASTER_KEY_B64.to_string())
+    let upload = build_stream(&dump_path, Some(&crate::utils::edge_key::EncryptionKey { key_b64: MASTER_KEY_B64.to_string(), kid: None }))
         .await
         .unwrap();
 
