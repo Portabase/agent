@@ -303,6 +303,27 @@
         "method": "physical",
         "full_every_days": 7
       }
+    },
+    {
+      "name": "Test database - IBM Db2",
+      "database": "TESTDB",
+      "type": "db2",
+      "username": "db2inst1",
+      "password": "changeme",
+      "generated_id": "db200000-0000-4000-8000-000000000001",
+      "options": {
+        "instance": "db2inst1"
+      }
+    },
+    {
+      "name": "Test database - Supabase",
+      "database": "postgres",
+      "type": "supabase",
+      "username": "postgres",
+      "password": "changeme",
+      "port": 5432,
+      "host": "db-supabase",
+      "generated_id": "5abac0de-0000-4000-8000-000000000001"
     }
   ]
 }

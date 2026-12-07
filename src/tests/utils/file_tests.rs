@@ -53,7 +53,7 @@ async fn encrypt_and_decrypt_round_trip_restores_original_bytes() -> Result<()> 
     fs::write(&input_path, original).await?;
 
     let key = general_purpose::STANDARD.encode([7u8; 32]);
-    let mut encrypted_stream = encrypt_file_stream_gcm(input_path.clone(), key.clone()).await?;
+    let mut encrypted_stream = encrypt_file_stream_gcm(input_path.clone(), crate::utils::edge_key::EncryptionKey { key_b64: key.clone(), kid: None }).await?;
     let mut encrypted_file = fs::File::create(&encrypted_path).await?;
 
     while let Some(chunk) = encrypted_stream.next().await {
@@ -75,7 +75,7 @@ async fn encrypt_stream_starts_with_json_header_line() -> Result<()> {
     fs::write(&input_path, b"header test").await?;
 
     let key = general_purpose::STANDARD.encode([9u8; 32]);
-    let mut encrypted_stream = encrypt_file_stream_gcm(input_path, key).await?;
+    let mut encrypted_stream = encrypt_file_stream_gcm(input_path, crate::utils::edge_key::EncryptionKey { key_b64: key, kid: None }).await?;
     let first_chunk = encrypted_stream.next().await.unwrap()?;
 
     let header_end = first_chunk
@@ -113,4 +113,46 @@ fn decrypt_json_gcm_rejects_wrong_key() {
 fn decrypt_json_gcm_rejects_short_input() {
     // 8 bytes base64 -> shorter than nonce(12)+tag(16)
     assert!(decrypt_json_gcm("AAAAAAAAAAA=", VECTOR_KEY_B64).is_err());
+}
+
+#[tokio::test]
+async fn encrypt_stream_header_carries_the_key_id() -> Result<()> {
+    use crate::utils::edge_key::EncryptionKey;
+    let tmp = tempdir()?;
+    let input_path = tmp.path().join("plain.txt");
+    let encrypted_path = tmp.path().join("plain.txt.enc");
+    let decrypted_path = tmp.path().join("decrypted.txt");
+    fs::write(&input_path, b"kid test").await?;
+
+    let key = EncryptionKey { key_b64: general_purpose::STANDARD.encode([5u8; 32]), kid: Some("db:G".to_string()) };
+    let mut encrypted_stream = encrypt_file_stream_gcm(input_path, key.clone()).await?;
+    let mut encrypted = Vec::new();
+    while let Some(chunk) = encrypted_stream.next().await {
+        encrypted.extend_from_slice(&chunk?);
+    }
+    let header_end = encrypted.iter().position(|byte| *byte == b'\n').unwrap();
+    let header: Value = serde_json::from_slice(&encrypted[..header_end])?;
+    assert_eq!(header["kid"], "db:G");
+
+    fs::write(&encrypted_path, &encrypted).await?;
+    decrypt_file_stream_gcm(encrypted_path, decrypted_path.clone(), key.key_b64).await?;
+    assert_eq!(fs::read(decrypted_path).await?, b"kid test");
+    Ok(())
+}
+
+#[tokio::test]
+async fn encrypt_stream_header_without_key_id_keeps_the_legacy_prefix() -> Result<()> {
+    use crate::utils::edge_key::EncryptionKey;
+    let tmp = tempdir()?;
+    let input_path = tmp.path().join("plain.txt");
+    fs::write(&input_path, b"legacy").await?;
+
+    let key = EncryptionKey { key_b64: general_purpose::STANDARD.encode([5u8; 32]), kid: None };
+    let mut encrypted_stream = encrypt_file_stream_gcm(input_path, key).await?;
+    let first_chunk = encrypted_stream.next().await.unwrap()?;
+    let header_end = first_chunk.iter().position(|byte| *byte == b'\n').unwrap();
+    let header = std::str::from_utf8(&first_chunk[..header_end])?;
+    assert!(header.starts_with(r#"{"version":1,"cipher":"AES-256-GCM","chunk_size":"#));
+    assert!(!header.contains("kid"));
+    Ok(())
 }

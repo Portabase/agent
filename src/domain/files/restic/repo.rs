@@ -6,7 +6,7 @@ use crate::services::storage::providers::local::{LOCAL_STORAGE_USER, local_stora
 use crate::services::storage::providers::rclone::helpers::{max_connections, remote_target, write_config};
 use crate::services::storage::providers::rclone::target::{RcloneTarget, rclone_target};
 use crate::settings::CONFIG;
-use crate::utils::edge_key::EdgeKey;
+use crate::core::context::Context as AgentContext;
 use crate::utils::file::folder_or_default;
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
@@ -40,7 +40,7 @@ impl ResticRun {
         match self.code {
             10 => anyhow!("restic {op}: repository does not exist"),
             11 => anyhow!("restic {op}: repository is locked by another operation (waited 5 minutes)"),
-            12 => anyhow!("restic {op}: wrong repository password (did the master key change?)"),
+            12 => anyhow!("restic {op}: wrong repository password"),
             code => anyhow!("restic {op} failed (exit {code}): {}", self.stderr_tail.trim()),
         }
     }
@@ -65,8 +65,12 @@ fn usable_cache_dir(cache_dir: PathBuf) -> Option<PathBuf> {
 }
 
 impl ResticRepo {
-    pub fn open(storage: &DatabaseStorage, generated_id: &str, edge_key: &EdgeKey) -> Result<Self> {
-        let password = derive_password(&edge_key.master_key_b64, generated_id)?;
+    pub fn open(storage: &DatabaseStorage, generated_id: &str, ctx: &AgentContext) -> Result<Self> {
+        let edge_key = &ctx.edge_key;
+        let password = match ctx.backup_keys_for(generated_id) {
+            Some(keys) => derive_password(&keys.backup_key_b64, generated_id)?,
+            None => derive_password(&edge_key.master_key_b64, generated_id)?,
+        };
         let cache_dir = PathBuf::from(&CONFIG.data_path).join("cache/restic");
         if storage.provider == "local" {
             return Ok(Self::rest(
@@ -218,6 +222,34 @@ impl ResticRepo {
         Ok(run)
     }
 
+    pub async fn unlock(&mut self, candidates: &[String], logger: &JobLogger) -> Result<()> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let cat = self.run(["cat", "config"], logger).await?;
+        if cat.code != 12 {
+            return Ok(());
+        }
+        let backup_password = std::mem::take(&mut self.password);
+        for candidate in candidates {
+            self.password = candidate.clone();
+            if self.run(["cat", "config"], logger).await?.code != 0 {
+                continue;
+            }
+            let mut password_file = tempfile::NamedTempFile::new()?;
+            std::io::Write::write_all(&mut password_file, backup_password.as_bytes())?;
+            let added = self.run(["key".as_ref(), "add".as_ref(), "--new-password-file".as_ref(), password_file.path().as_os_str()], logger).await?;
+            self.password = backup_password;
+            if added.code != 0 {
+                return Err(added.error("key add"));
+            }
+            logger.log("info", "Added the backup key password to restic repository".to_string());
+            return Ok(());
+        }
+        self.password = backup_password;
+        Err(cat.error("cat config"))
+    }
+
     pub async fn ensure_initialized(&self, logger: &JobLogger) -> Result<()> {
         let cat = self.run(["cat", "config"], logger).await?;
         match cat.code {
@@ -230,4 +262,13 @@ impl ResticRepo {
             _ => Err(cat.error("cat config")),
         }
     }
+}
+
+pub fn fallback_passwords(ctx: &AgentContext, generated_id: &str) -> Result<Vec<String>> {
+    let Some(keys) = ctx.backup_keys_for(generated_id) else {
+        return Ok(Vec::new());
+    };
+    let mut passwords = vec![derive_password(&ctx.edge_key.master_key_b64, generated_id)?];
+    passwords.extend(keys.restic_fallback);
+    Ok(passwords)
 }

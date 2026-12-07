@@ -1,3 +1,4 @@
+use crate::utils::edge_key::EncryptionKey;
 use crate::utils::file::encrypt_file_stream_gcm;
 use anyhow::Result;
 use bytes::Bytes;
@@ -14,12 +15,10 @@ pub struct UploadStream {
 
 pub async fn build_stream(
     file_path: &std::path::Path,
-    encrypt: bool,
-    master_key_b64: &String,
+    encryption: Option<&EncryptionKey>,
 ) -> Result<UploadStream> {
-    if encrypt {
-        let encrypted_stream =
-            encrypt_file_stream_gcm(file_path.to_path_buf(), master_key_b64.to_string()).await?;
+    if let Some(key) = encryption {
+        let encrypted_stream = encrypt_file_stream_gcm(file_path.to_path_buf(), key.clone()).await?;
 
         let stream = Box::pin(
             encrypted_stream

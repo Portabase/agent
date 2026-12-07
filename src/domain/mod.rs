@@ -10,3 +10,5 @@ mod valkey;
 mod mariadb;
 mod firebird;
 pub mod mssql;
+pub mod db2;
+pub mod supabase;

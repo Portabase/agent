@@ -339,6 +339,7 @@ fn upload_status_sends_stats_only_when_set() {
         size: 3,
         backup_id: "b".into(),
         stats,
+        encryption_key: None,
     };
     let sync = SyncStats { transfers: 2, deletes: 1, replica_bytes: Some(8), ..Default::default() };
     let with = serde_json::to_value(request(Some(sync.report()))).unwrap();
@@ -442,4 +443,64 @@ fn restore_info_parses_physical_files() {
     assert_eq!(info.files.len(), 2);
     assert_eq!(info.files[0].size.as_deref(), Some("123"));
     assert_eq!(info.files[1].size.as_deref(), Some("456"));
+}
+
+#[test]
+fn resolve_backup_keys_decrypts_the_keys_envelope() {
+    use crate::services::status::resolve_backup_keys;
+    use base64::{engine::general_purpose, Engine};
+
+    let edge_key_b64 = general_purpose::STANDARD.encode([7u8; 32]);
+    let keys = r#"{"backupKey":"ZGI=","resticFallback":["aa","bb"]}"#;
+    let status: DatabaseStatus = serde_json::from_value(json!({
+        "dbms": "postgresql",
+        "generatedId": "16678159-ff7e-4c97-8c83-0adeff214681",
+        "encrypt": true,
+        "keys_ciphertext": encrypt_json_gcm(keys.as_bytes(), &edge_key_b64),
+        "data": { "backup": { "action": false, "cron": null }, "restore": { "action": false } }
+    }))
+    .unwrap();
+
+    let resolved = resolve_backup_keys(&status, &edge_key_b64).unwrap().expect("keys");
+    assert_eq!(resolved.backup_key_b64, "ZGI=");
+    assert_eq!(resolved.restic_fallback, vec!["aa".to_string(), "bb".to_string()]);
+}
+
+#[test]
+fn resolve_backup_keys_is_none_without_the_envelope() {
+    use crate::services::status::resolve_backup_keys;
+    let status: DatabaseStatus = serde_json::from_value(json!({
+        "dbms": "postgresql",
+        "generatedId": "16678159-ff7e-4c97-8c83-0adeff214681",
+        "encrypt": true,
+        "data": { "backup": { "action": false, "cron": null }, "restore": { "action": false } }
+    }))
+    .unwrap();
+    assert!(resolve_backup_keys(&status, "ZWRnZQ==").unwrap().is_none());
+}
+
+#[test]
+fn resolve_restore_keys_decrypts_archive_and_chain_keys() {
+    use crate::services::status::resolve_restore_keys;
+    use base64::{engine::general_purpose, Engine};
+
+    let edge_key_b64 = general_purpose::STANDARD.encode([7u8; 32]);
+    let wrapped = |key: &str| encrypt_json_gcm(format!("\"{key}\"").as_bytes(), &edge_key_b64);
+    let mut status: DatabaseStatus = serde_json::from_value(json!({
+        "dbms": "postgresql",
+        "generatedId": "16678159-ff7e-4c97-8c83-0adeff214681",
+        "encrypt": true,
+        "data": {
+            "backup": { "action": false, "cron": null },
+            "restore": { "action": true, "file": "https://x/a.tar.gz.enc", "keyCiphertext": wrapped("QQ=="),
+                         "files": [ { "url": "https://x/1.enc", "size": 1, "keyCiphertext": wrapped("Qg==") },
+                                    { "url": "https://x/2.enc", "size": 2 } ] }
+        }
+    }))
+    .unwrap();
+
+    resolve_restore_keys(&mut status, &edge_key_b64).unwrap();
+    assert_eq!(status.data.restore.key_b64.as_deref(), Some("QQ=="));
+    assert_eq!(status.data.restore.files[0].key_b64.as_deref(), Some("Qg=="));
+    assert_eq!(status.data.restore.files[1].key_b64, None);
 }
