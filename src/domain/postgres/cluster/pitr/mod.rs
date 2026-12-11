@@ -1,5 +1,9 @@
+pub mod checks;
 pub mod position;
 pub mod reconcile;
+pub mod slots;
+pub mod spool;
+pub mod waldump;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotState {

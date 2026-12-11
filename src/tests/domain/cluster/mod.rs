@@ -28,9 +28,20 @@ async fn start_physical_cluster(
     tag: &str,
     summarize: bool,
 ) -> (ContainerAsync<Postgres>, DatabaseConfig) {
-    let mut server_settings = vec!["-c", "fsync=off"];
+    start_physical_cluster_with(tag, summarize, &[]).await
+}
+
+async fn start_physical_cluster_with(
+    tag: &str,
+    summarize: bool,
+    extra_settings: &[(&str, &str)],
+) -> (ContainerAsync<Postgres>, DatabaseConfig) {
+    let mut server_settings = vec!["-c".to_string(), "fsync=off".to_string()];
     if summarize && tag.parse::<u32>().is_ok_and(|major| major >= 17) {
-        server_settings.extend(["-c", "summarize_wal=on"]);
+        server_settings.extend(["-c".to_string(), "summarize_wal=on".to_string()]);
+    }
+    for (name, value) in extra_settings {
+        server_settings.extend(["-c".to_string(), format!("{name}={value}")]);
     }
     let container = Postgres::default()
         .with_env_var("POSTGRES_USER", "testuser")
