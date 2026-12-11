@@ -1,6 +1,7 @@
 mod backup;
 mod database;
 mod physical;
+mod pitr;
 mod restore;
 
 use crate::services::config::{DatabaseConfig, DbType};
