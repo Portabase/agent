@@ -320,11 +320,51 @@ fn ping_payload_sends_method_only_when_set() {
         generated_id: "g",
         ping_status: true,
         method,
+        pitr: None,
     };
     let with = serde_json::to_value(payload(Some("sync"))).unwrap();
     assert_eq!(with["method"], "sync");
     let without = serde_json::to_value(payload(None)).unwrap();
     assert!(without.get("method").is_none(), "{without}");
+}
+
+#[test]
+fn ping_payload_reports_pitr_for_local_cluster_only() {
+    use crate::services::api::endpoints::status::DatabasePayload;
+    use crate::services::config::{build_config, InputDatabaseConfig};
+    use crate::services::dashboard_config::local_only_ids;
+    use crate::services::status::payload_pitr;
+    let build = |db_type: &str| {
+        let json = format!(
+            r#"{{ "name": "x", "type": "{db_type}", "username": "u", "password": "p", "port": 5432, "host": "h", "database": "d",
+                   "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681",
+                   "options": {{ "method": "physical", "pitr": true }} }}"#
+        );
+        build_config(serde_json::from_str::<InputDatabaseConfig>(&json).unwrap())
+    };
+    let cluster = build("postgresql-cluster").unwrap();
+    let local_ids = local_only_ids(&[cluster.clone()], &[]);
+    assert_eq!(payload_pitr(&cluster, &local_ids), Some(true));
+    assert_eq!(payload_pitr(&cluster, &Default::default()), None);
+    let mysql = build_config(
+        serde_json::from_str::<InputDatabaseConfig>(
+            r#"{ "name": "m", "type": "mysql", "username": "u", "password": "p", "port": 3306, "host": "h", "database": "d",
+                 "generated_id": "26678159-ff7e-4c97-8c83-0adeff214681" }"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload_pitr(&mysql, &local_only_ids(&[mysql.clone()], &[])), None);
+    let payload = |pitr: Option<bool>| DatabasePayload {
+        name: "x",
+        dbms: "postgresql-cluster",
+        generated_id: "g",
+        ping_status: true,
+        method: None,
+        pitr,
+    };
+    assert_eq!(serde_json::to_value(payload(Some(true))).unwrap()["pitr"], true);
+    assert!(serde_json::to_value(payload(None)).unwrap().get("pitr").is_none());
 }
 
 #[test]

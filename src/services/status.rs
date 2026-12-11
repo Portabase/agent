@@ -6,7 +6,7 @@ use crate::services::api::endpoints::status::DatabasePayload;
 use crate::services::api::models::agent::status::DatabaseStatus;
 use crate::services::api::models::agent::status::DatabaseStorage;
 use crate::services::api::models::agent::status::PingResult;
-use crate::services::config::{build_config, cluster_method, files_method, DatabaseConfig, DbType, InputDatabaseConfig};
+use crate::services::config::{build_config, cluster_method, files_method, pitr_enabled, DatabaseConfig, DbType, InputDatabaseConfig};
 use crate::settings::CONFIG;
 use crate::utils::edge_key::BackupKeys;
 use crate::utils::file::decrypt_json_gcm;
@@ -86,6 +86,13 @@ pub fn payload_method(db: &DatabaseConfig, local_ids: &HashSet<String>) -> Optio
     }
 }
 
+pub fn payload_pitr(db: &DatabaseConfig, local_ids: &HashSet<String>) -> Option<bool> {
+    match db.db_type {
+        DbType::PostgresqlCluster => local_ids.contains(&db.generated_id).then(|| pitr_enabled(db)),
+        _ => None,
+    }
+}
+
 pub struct StatusService {
     ctx: Arc<Context>,
     client: Client,
@@ -119,6 +126,7 @@ impl StatusService {
                     generated_id: &db.generated_id,
                     ping_status: reachable,
                     method: payload_method(db, local_ids),
+                    pitr: payload_pitr(db, local_ids),
                 })
             }))
             .await?;

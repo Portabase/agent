@@ -15,6 +15,8 @@ pub struct DatabasePayload<'a> {
     pub ping_status: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub method: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pitr: Option<bool>,
 }
 
 #[derive(Serialize)]

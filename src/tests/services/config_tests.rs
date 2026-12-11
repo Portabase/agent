@@ -2,7 +2,7 @@ use crate::core::context::Context;
 use crate::services::api::ApiClient;
 use crate::services::config::ConfigService;
 use crate::services::config::{DatabasesConfig, InputDatabaseConfig, build_config, files_method};
-use crate::services::config::{cluster_method, full_every_days, validate_cluster_options};
+use crate::services::config::{cluster_method, full_every_days, log_ship_seconds, pitr_enabled, validate_cluster_options};
 use crate::utils::edge_key::EdgeKey;
 use std::collections::HashMap;
 use std::io::Write;
@@ -571,4 +571,36 @@ fn validate_cluster_options_rejects_bad_full_every_days() {
 fn cluster_source_with_bad_method_is_refused_by_build_config() {
     let message = build_config(cluster_input(r#", "options": { "method": "incremental" }"#)).unwrap_err();
     assert!(message.contains("Unknown method"), "{message}");
+}
+
+fn cluster_cfg(options: serde_json::Value) -> crate::services::config::DatabaseConfig {
+    build_config(cluster_input(&format!(r#", "options": {options}"#))).unwrap()
+}
+
+#[test]
+fn pitr_options_are_validated() {
+    let opts = |value: serde_json::Value| value.as_object().unwrap().clone().into_iter().collect::<HashMap<_, _>>();
+    use serde_json::json;
+    assert!(validate_cluster_options("postgresql-cluster", "db", Some(&opts(json!({"method": "physical", "pitr": true, "log_ship_seconds": 60})))).is_ok());
+    assert_eq!(
+        validate_cluster_options("postgresql-cluster", "db", Some(&opts(json!({"pitr": true})))).unwrap_err(),
+        "pitr needs method physical for postgresql-cluster source 'db'"
+    );
+    assert_eq!(
+        validate_cluster_options("db2", "db", Some(&opts(json!({"method": "physical", "pitr": true})))).unwrap_err(),
+        "pitr is only available for postgresql-cluster sources ('db')"
+    );
+    assert!(validate_cluster_options("postgresql-cluster", "db", Some(&opts(json!({"method": "physical", "pitr": "yes"})))).is_err());
+    for seconds in [9, 3601] {
+        assert!(validate_cluster_options("postgresql-cluster", "db", Some(&opts(json!({"method": "physical", "log_ship_seconds": seconds})))).is_err());
+    }
+}
+
+#[test]
+fn pitr_defaults() {
+    use serde_json::json;
+    assert!(!pitr_enabled(&cluster_cfg(json!({"method": "physical"}))));
+    assert!(pitr_enabled(&cluster_cfg(json!({"method": "physical", "pitr": true}))));
+    assert_eq!(log_ship_seconds(&cluster_cfg(json!({"method": "physical"}))), 60);
+    assert_eq!(log_ship_seconds(&cluster_cfg(json!({"method": "physical", "log_ship_seconds": 30}))), 30);
 }
