@@ -1,0 +1,259 @@
+pub mod ship;
+pub mod stream;
+
+use crate::core::context::Context;
+use crate::domain::postgres::cluster::pitr::{durable_slot, slots, work_slot};
+use crate::domain::postgres::connection::connect;
+use crate::services::api::models::agent::log_stream::{
+    LogCursor, LogStreamAction, LogStreamReport, LogStreamState,
+};
+use crate::services::api::models::agent::status::DatabaseStatus;
+use crate::services::config::{DatabaseConfig, DatabasesConfig, pitr_enabled};
+use crate::settings::CONFIG;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const DROP_ATTEMPTS: u32 = 20;
+const DROP_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy)]
+pub struct ShipLimits {
+    pub ship_bytes: u64,
+    pub pause_bytes: u64,
+}
+
+impl Default for ShipLimits {
+    fn default() -> Self {
+        Self {
+            ship_bytes: GIB,
+            pause_bytes: 4 * GIB,
+        }
+    }
+}
+
+pub(crate) fn spool_dir(generated_id: &str) -> PathBuf {
+    PathBuf::from(&CONFIG.data_path)
+        .join("log-spool")
+        .join(generated_id)
+}
+
+struct StreamTask {
+    storage_ids: BTreeSet<String>,
+    encrypt: bool,
+    cancel: CancellationToken,
+    handle: JoinHandle<()>,
+    report: Arc<Mutex<LogStreamReport>>,
+}
+
+pub struct LogStreamService {
+    ctx: Arc<Context>,
+    tasks: HashMap<String, StreamTask>,
+    stopped: HashMap<String, LogStreamReport>,
+    finishing: HashMap<String, JoinHandle<()>>,
+    dropped: HashSet<String>,
+}
+
+impl LogStreamService {
+    pub fn new(ctx: Arc<Context>) -> Self {
+        Self {
+            ctx,
+            tasks: HashMap::new(),
+            stopped: HashMap::new(),
+            finishing: HashMap::new(),
+            dropped: HashSet::new(),
+        }
+    }
+
+    pub fn reconcile(&mut self, statuses: &[DatabaseStatus], configs: &DatabasesConfig) {
+        let mut present = HashSet::new();
+        for status in statuses {
+            let generated_id = status.generated_id.as_str();
+            present.insert(generated_id);
+            let cfg = configs
+                .databases
+                .iter()
+                .find(|cfg| cfg.generated_id == generated_id);
+            match (status.data.log_stream.as_ref(), cfg) {
+                (Some(info), Some(cfg))
+                    if info.action == LogStreamAction::Stream && pitr_enabled(cfg) =>
+                {
+                    self.stream(cfg, status, info.cursor.clone())
+                }
+                (Some(info), cfg) if info.action == LogStreamAction::Drop => {
+                    self.drop_stream(generated_id, cfg.cloned())
+                }
+                (Some(_), _) => self.stop(generated_id, true),
+                (None, _) => self.stop(generated_id, false),
+            }
+        }
+        let absent: Vec<String> = self
+            .tasks
+            .keys()
+            .chain(self.stopped.keys())
+            .filter(|generated_id| !present.contains(generated_id.as_str()))
+            .cloned()
+            .collect();
+        for generated_id in absent {
+            self.stop(&generated_id, false);
+        }
+    }
+
+    pub fn reports(&self) -> HashMap<String, LogStreamReport> {
+        self.tasks
+            .iter()
+            .map(|(generated_id, task)| (generated_id.clone(), snapshot(&task.report)))
+            .chain(
+                self.stopped
+                    .iter()
+                    .map(|(generated_id, report)| (generated_id.clone(), report.clone())),
+            )
+            .collect()
+    }
+
+    fn stream(&mut self, cfg: &DatabaseConfig, status: &DatabaseStatus, cursor: Option<LogCursor>) {
+        let storage_ids: BTreeSet<String> = status
+            .storages
+            .iter()
+            .map(|storage| storage.id.clone())
+            .collect();
+        if let Some(task) = self.tasks.get(&cfg.generated_id)
+            && task.storage_ids == storage_ids
+            && task.encrypt == status.encrypt
+            && !task.handle.is_finished()
+        {
+            return;
+        }
+        self.stop(&cfg.generated_id, false);
+        self.dropped.remove(&cfg.generated_id);
+        let previous = self.finishing.remove(&cfg.generated_id);
+
+        info!("Starting the log stream of {}", cfg.generated_id);
+        let report = Arc::new(Mutex::new(LogStreamReport {
+            state: LogStreamState::Starting,
+            position: cursor.as_ref().map(|cursor| cursor.position.clone()),
+            lineage: cursor.as_ref().map(|cursor| cursor.lineage.clone()),
+            error: None,
+            gap: None,
+        }));
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn({
+            let ctx = self.ctx.clone();
+            let cfg = cfg.clone();
+            let storages = status.storages.clone();
+            let encrypt = status.encrypt;
+            let report = report.clone();
+            let cancel = cancel.clone();
+            async move {
+                if let Some(previous) = previous {
+                    let _ = previous.await;
+                }
+                stream::run(
+                    ctx,
+                    cfg,
+                    cursor,
+                    storages,
+                    encrypt,
+                    ShipLimits::default(),
+                    report,
+                    cancel,
+                )
+                .await;
+            }
+        });
+        self.tasks.insert(
+            cfg.generated_id.clone(),
+            StreamTask {
+                storage_ids,
+                encrypt: status.encrypt,
+                cancel,
+                handle,
+                report,
+            },
+        );
+    }
+
+    fn stop(&mut self, generated_id: &str, keep_report: bool) {
+        let last_report = self.tasks.remove(generated_id).map(|task| {
+            info!("Stopping the log stream of {generated_id}");
+            task.cancel.cancel();
+            self.finishing.insert(generated_id.to_string(), task.handle);
+            snapshot(&task.report)
+        });
+        if !keep_report {
+            self.stopped.remove(generated_id);
+            return;
+        }
+        let report = last_report
+            .or_else(|| self.stopped.remove(generated_id))
+            .unwrap_or(LogStreamReport {
+                state: LogStreamState::Stopped,
+                position: None,
+                lineage: None,
+                error: None,
+                gap: None,
+            });
+        self.stopped.insert(
+            generated_id.to_string(),
+            LogStreamReport {
+                state: LogStreamState::Stopped,
+                ..report
+            },
+        );
+    }
+
+    fn drop_stream(&mut self, generated_id: &str, cfg: Option<DatabaseConfig>) {
+        self.stop(generated_id, false);
+        if !self.dropped.insert(generated_id.to_string()) {
+            return;
+        }
+        let previous = self.finishing.remove(generated_id);
+        let owned_id = generated_id.to_string();
+        let handle = tokio::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            match drop_slots_and_spool(cfg.as_ref(), &owned_id).await {
+                Ok(()) => info!("Dropped the log stream of {owned_id}"),
+                Err(error) => warn!("Cannot drop the log stream of {owned_id}: {error:#}"),
+            }
+        });
+        self.finishing.insert(generated_id.to_string(), handle);
+    }
+}
+
+fn snapshot(report: &Mutex<LogStreamReport>) -> LogStreamReport {
+    match report.lock() {
+        Ok(report) => report.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+async fn drop_slots_and_spool(
+    cfg: Option<&DatabaseConfig>,
+    generated_id: &str,
+) -> anyhow::Result<()> {
+    if let Some(cfg) = cfg {
+        let client = connect(cfg).await?;
+        for slot in [work_slot(generated_id), durable_slot(generated_id)] {
+            let mut attempt = 1;
+            while let Err(error) = slots::drop_if_exists(&client, &slot).await {
+                if attempt == DROP_ATTEMPTS {
+                    return Err(error);
+                }
+                attempt += 1;
+                tokio::time::sleep(DROP_RETRY_DELAY).await;
+            }
+        }
+    }
+    match tokio::fs::remove_dir_all(spool_dir(generated_id)).await {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}

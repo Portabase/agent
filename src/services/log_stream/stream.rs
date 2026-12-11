@@ -1,0 +1,387 @@
+use super::ship::{self, ShipOutcome};
+use super::{ShipLimits, spool_dir};
+use crate::core::context::Context;
+use crate::domain::postgres::cluster::pitr::checks::{StreamFacts, preflight};
+use crate::domain::postgres::cluster::pitr::position::lineage;
+use crate::domain::postgres::cluster::pitr::reconcile::decide;
+use crate::domain::postgres::cluster::pitr::spool::{complete_segments, total_bytes};
+use crate::domain::postgres::cluster::pitr::{
+    CursorFacts, Reconciliation, durable_slot, slots, work_slot,
+};
+use crate::domain::postgres::connection::{connect, select_pg_path};
+use crate::domain::postgres::tls::libpq_env;
+use crate::services::api::models::agent::log_stream::{
+    LogCursor, LogGap, LogStreamReport, LogStreamState,
+};
+use crate::services::api::models::agent::status::DatabaseStorage;
+use crate::services::config::{DatabaseConfig, log_ship_seconds};
+use anyhow::{Context as _, Result, anyhow};
+use std::io::ErrorKind;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::time::{Instant, sleep};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+const MIN_BACKOFF: Duration = Duration::from_secs(5);
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
+const POLL: Duration = Duration::from_millis(250);
+const UNACKNOWLEDGED_INTERVALS: u32 = 3;
+
+struct StreamState {
+    cursor: Option<CursorFacts>,
+    gap: bool,
+    healthy_at: Instant,
+}
+
+enum Interruption {
+    Setup(anyhow::Error),
+    Receiver(anyhow::Error),
+    Ship(anyhow::Error),
+    Rejected(Option<LogCursor>),
+}
+
+struct Receiver {
+    child: Child,
+    last_line: Arc<Mutex<String>>,
+}
+
+impl Receiver {
+    fn start(cfg: &DatabaseConfig, facts: &StreamFacts, spool: &Path) -> Result<Self> {
+        let program = select_pg_path(&facts.major.to_string()).join("pg_receivewal");
+        let mut child = Command::new(&program)
+            .arg("-D")
+            .arg(spool)
+            .arg(format!("--slot={}", work_slot(&cfg.generated_id)))
+            .args([
+                "-h",
+                &cfg.host,
+                "-p",
+                &cfg.port.to_string(),
+                "-U",
+                &cfg.username,
+            ])
+            .args(["-w", "-v"])
+            .env("PGPASSWORD", &cfg.password)
+            .envs(libpq_env(cfg))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("Cannot run {}", program.display()))?;
+        let last_line = Arc::new(Mutex::new(String::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let last_line = last_line.clone();
+            let generated_id = cfg.generated_id.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    debug!("pg_receivewal ({generated_id}): {line}");
+                    if let Ok(mut last) = last_line.lock() {
+                        *last = line;
+                    }
+                }
+            });
+        }
+        Ok(Self { child, last_line })
+    }
+
+    fn exited(&mut self) -> Option<anyhow::Error> {
+        match self.child.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => {
+                let last_line = self
+                    .last_line
+                    .lock()
+                    .map(|line| line.clone())
+                    .unwrap_or_default();
+                Some(anyhow!("pg_receivewal exited ({status}): {last_line}"))
+            }
+            Err(error) => Some(error.into()),
+        }
+    }
+}
+
+fn cursor_facts(cursor: LogCursor) -> Option<CursorFacts> {
+    Some(CursorFacts {
+        position: cursor.position.parse().ok()?,
+        lineage: cursor.lineage,
+    })
+}
+
+fn update(report: &Mutex<LogStreamReport>, change: impl FnOnce(&mut LogStreamReport)) {
+    if let Ok(mut report) = report.lock() {
+        change(&mut report);
+    }
+}
+
+fn record_failure(
+    report: &Mutex<LogStreamReport>,
+    generated_id: &str,
+    error: anyhow::Error,
+    state: Option<LogStreamState>,
+) {
+    let message = format!("{error:#}");
+    warn!("Log stream {generated_id}: {message}");
+    update(report, |report| {
+        report.error = Some(message);
+        if let Some(state) = state {
+            report.state = state;
+        }
+    });
+}
+
+pub async fn run(
+    ctx: Arc<Context>,
+    cfg: DatabaseConfig,
+    cursor: Option<LogCursor>,
+    storages: Vec<DatabaseStorage>,
+    encrypt: bool,
+    limits: ShipLimits,
+    report: Arc<Mutex<LogStreamReport>>,
+    cancel: CancellationToken,
+) {
+    let interval = Duration::from_secs(log_ship_seconds(&cfg));
+    let mut stream = StreamState {
+        cursor: cursor.and_then(cursor_facts),
+        gap: false,
+        healthy_at: Instant::now(),
+    };
+    let mut backoff = MIN_BACKOFF;
+    loop {
+        let healthy_before = stream.healthy_at;
+        let interruption = tokio::select! {
+            _ = cancel.cancelled() => return,
+            interruption = cycle(&ctx, &cfg, &storages, encrypt, limits, interval, &mut stream, &report) => interruption,
+        };
+        let unacknowledged = stream.healthy_at.elapsed() > interval * UNACKNOWLEDGED_INTERVALS;
+        match interruption {
+            Interruption::Rejected(cursor) => {
+                info!(
+                    "Log stream {}: the dashboard holds another cursor, restarting",
+                    cfg.generated_id
+                );
+                stream.cursor = cursor.and_then(cursor_facts);
+                stream.gap = false;
+            }
+            Interruption::Setup(error) => record_failure(
+                &report,
+                &cfg.generated_id,
+                error,
+                Some(LogStreamState::Broken),
+            ),
+            Interruption::Receiver(error) => record_failure(
+                &report,
+                &cfg.generated_id,
+                error,
+                unacknowledged.then_some(LogStreamState::Broken),
+            ),
+            Interruption::Ship(error) => record_failure(
+                &report,
+                &cfg.generated_id,
+                error,
+                unacknowledged.then_some(LogStreamState::Stalled),
+            ),
+        }
+        if stream.healthy_at > healthy_before {
+            backoff = MIN_BACKOFF;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+async fn cycle(
+    ctx: &Arc<Context>,
+    cfg: &DatabaseConfig,
+    storages: &[DatabaseStorage],
+    encrypt: bool,
+    limits: ShipLimits,
+    interval: Duration,
+    stream: &mut StreamState,
+    report: &Mutex<LogStreamReport>,
+) -> Interruption {
+    let spool = spool_dir(&cfg.generated_id);
+    let (facts, receiver) = match prepare(cfg, &spool, stream, report).await {
+        Ok(prepared) => prepared,
+        Err(error) => return Interruption::Setup(error),
+    };
+    let mut receiver = Some(receiver);
+    let mut hold_pause = false;
+    let mut last_ship = Instant::now();
+    loop {
+        sleep(POLL).await;
+        let complete = match supervise(&mut receiver, cfg, &facts, &spool, limits, !hold_pause) {
+            Ok(complete) => complete,
+            Err(error) => return Interruption::Receiver(error),
+        };
+        if last_ship.elapsed() < interval && complete < limits.ship_bytes {
+            continue;
+        }
+        last_ship = Instant::now();
+        let (outcome, receiver_error) = {
+            let shipping = ship::once(
+                ctx,
+                cfg,
+                &facts,
+                &spool,
+                &mut stream.cursor,
+                &mut stream.gap,
+                storages,
+                encrypt,
+            );
+            tokio::pin!(shipping);
+            let mut receiver_error = None;
+            let outcome = loop {
+                tokio::select! {
+                    outcome = &mut shipping => break outcome,
+                    _ = sleep(POLL), if receiver_error.is_none() => {
+                        receiver_error = supervise(&mut receiver, cfg, &facts, &spool, limits, !hold_pause).err();
+                    }
+                }
+            };
+            (outcome, receiver_error)
+        };
+        if let Some(error) = receiver_error {
+            return Interruption::Receiver(error);
+        }
+        match outcome {
+            Ok(ShipOutcome::Nothing) => hold_pause = hold_pause || receiver.is_none(),
+            Ok(ShipOutcome::Accepted { end }) => {
+                hold_pause = false;
+                update(report, |report| {
+                    report.position = Some(end.to_string());
+                    report.gap = None;
+                });
+            }
+            Ok(ShipOutcome::Rejected(cursor)) => return Interruption::Rejected(cursor),
+            Err(error) => return Interruption::Ship(error),
+        }
+        stream.healthy_at = Instant::now();
+        update(report, |report| {
+            report.state = LogStreamState::Streaming;
+            report.error = None;
+        });
+    }
+}
+
+async fn prepare(
+    cfg: &DatabaseConfig,
+    spool: &Path,
+    stream: &mut StreamState,
+    report: &Mutex<LogStreamReport>,
+) -> Result<(StreamFacts, Receiver)> {
+    let facts = preflight(cfg).await?;
+    let lineage = lineage(facts.system_identifier, facts.timeline);
+    let client = connect(cfg).await?;
+    let durable = durable_slot(&cfg.generated_id);
+    let slot = slots::state(&client, &durable).await?;
+    match decide(stream.cursor.as_ref(), slot.as_ref(), &lineage) {
+        Reconciliation::CreateFresh => {
+            slots::create_durable(&client, &durable).await?;
+        }
+        Reconciliation::Resume => {}
+        Reconciliation::AdvanceDurable(position) => {
+            info!(
+                "Log stream {}: advancing {durable} to the accepted cursor {position}",
+                cfg.generated_id
+            );
+            slots::advance(&client, &durable, position).await?;
+        }
+        Reconciliation::Gap { from, recreate } => {
+            let restart_lsn = match slot.and_then(|slot| slot.restart_lsn) {
+                Some(restart_lsn) if !recreate => restart_lsn,
+                _ => {
+                    slots::drop_if_exists(&client, &durable).await?;
+                    slots::create_durable(&client, &durable).await?
+                }
+            };
+            if restart_lsn <= from {
+                slots::advance(&client, &durable, from).await?;
+            } else {
+                warn!(
+                    "Log stream {}: WAL between {from} and {restart_lsn} is gone",
+                    cfg.generated_id
+                );
+                stream.gap = true;
+                update(report, |report| {
+                    report.gap = Some(LogGap {
+                        from: from.to_string(),
+                        to: restart_lsn.to_string(),
+                    })
+                });
+            }
+        }
+        Reconciliation::NewLineage => {
+            info!(
+                "Log stream {}: the server is on the new lineage {lineage}",
+                cfg.generated_id
+            );
+            slots::drop_if_exists(&client, &durable).await?;
+            slots::create_durable(&client, &durable).await?;
+            stream.cursor = None;
+            stream.gap = false;
+        }
+    }
+    slots::recopy_work(&client, &durable, &work_slot(&cfg.generated_id)).await?;
+    empty_spool(spool).await?;
+    let receiver = Receiver::start(cfg, &facts, spool)?;
+    update(report, |report| {
+        report.lineage = Some(lineage);
+        report.position = stream
+            .cursor
+            .as_ref()
+            .map(|cursor| cursor.position.to_string());
+        if report.state == LogStreamState::Starting {
+            report.state = LogStreamState::Streaming;
+        }
+    });
+    Ok((facts, receiver))
+}
+
+async fn empty_spool(spool: &Path) -> Result<()> {
+    match tokio::fs::remove_dir_all(spool).await {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            return Err(error).with_context(|| format!("Cannot empty {}", spool.display()));
+        }
+        _ => {}
+    }
+    tokio::fs::create_dir_all(spool)
+        .await
+        .with_context(|| format!("Cannot create {}", spool.display()))
+}
+
+fn supervise(
+    receiver: &mut Option<Receiver>,
+    cfg: &DatabaseConfig,
+    facts: &StreamFacts,
+    spool: &Path,
+    limits: ShipLimits,
+    pause_allowed: bool,
+) -> Result<u64> {
+    if let Some(error) = receiver.as_mut().and_then(Receiver::exited) {
+        *receiver = None;
+        return Err(error);
+    }
+    let complete = total_bytes(&complete_segments(spool, facts.segment_size)?);
+    let over_limit = pause_allowed && complete > limits.pause_bytes;
+    if receiver.is_some() && over_limit {
+        info!(
+            "Log stream {}: pausing pg_receivewal, {complete} bytes of segments wait in the spool",
+            cfg.generated_id
+        );
+        *receiver = None;
+    } else if receiver.is_none() && !over_limit {
+        info!("Log stream {}: resuming pg_receivewal", cfg.generated_id);
+        *receiver = Some(Receiver::start(cfg, facts, spool)?);
+    }
+    Ok(complete)
+}

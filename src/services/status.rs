@@ -3,6 +3,7 @@
 use crate::core::context::Context;
 use crate::domain::factory::DatabaseFactory;
 use crate::services::api::endpoints::status::DatabasePayload;
+use crate::services::api::models::agent::log_stream::LogStreamReport;
 use crate::services::api::models::agent::status::DatabaseStatus;
 use crate::services::api::models::agent::status::DatabaseStorage;
 use crate::services::api::models::agent::status::PingResult;
@@ -12,7 +13,7 @@ use crate::utils::edge_key::BackupKeys;
 use crate::utils::file::decrypt_json_gcm;
 use futures::future::try_join_all;
 use reqwest::Client;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
 use tracing::info;
@@ -110,6 +111,7 @@ impl StatusService {
         &self,
         databases: &[DatabaseConfig],
         local_ids: &HashSet<String>,
+        log_reports: &HashMap<String, LogStreamReport>,
     ) -> Result<PingResult, Box<dyn Error>> {
         let edge_key = &self.ctx.edge_key;
 
@@ -127,7 +129,7 @@ impl StatusService {
                     ping_status: reachable,
                     method: payload_method(db, local_ids),
                     pitr: payload_pitr(db, local_ids),
-                    log_stream: None,
+                    log_stream: log_reports.get(&db.generated_id).cloned(),
                 })
             }))
             .await?;
