@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::services::api::endpoints::agent::backup::{BackupUpdateRequest, PhysicalOutcome};
+use crate::services::api::endpoints::agent::backup::{BackupUpdateRequest, LogBase, PhysicalOutcome};
 use crate::services::api::models::agent::backup::{BackupResponse, BackupUploadResponse};
 use crate::services::api::models::agent::restore::ResultRestoreResponse;
 use crate::services::api::models::agent::status::{DatabaseStatus, PingResult, RestoreInfo};
@@ -466,11 +466,34 @@ fn physical_update_request_serializes_null_parent_for_full() {
     let outcome = PhysicalOutcome {
         parent_backup_id: None,
         manifest: "abc".to_string(),
+        log_base: None,
     };
     let body = update_request(Some(&outcome));
 
     assert!(body.get("parentBackupId").unwrap().is_null());
     assert_eq!(body["manifest"], "abc");
+}
+
+#[test]
+fn backup_update_serializes_log_base() {
+    let mut outcome = PhysicalOutcome {
+        parent_backup_id: None,
+        manifest: "abc".to_string(),
+        log_base: Some(LogBase {
+            lineage: "1:1".to_string(),
+            start_position: "33554472".to_string(),
+            end_position: "33554688".to_string(),
+            consistent_at: chrono::Utc::now(),
+        }),
+    };
+    let body = update_request(Some(&outcome));
+    assert_eq!(body["logBase"]["startPosition"], "33554472");
+    assert_eq!(body["logBase"]["endPosition"], "33554688");
+    assert_eq!(body["logBase"]["lineage"], "1:1");
+    assert!(body["logBase"]["consistentAt"].is_string());
+
+    outcome.log_base = None;
+    assert!(update_request(Some(&outcome)).get("logBase").is_none());
 }
 
 #[test]

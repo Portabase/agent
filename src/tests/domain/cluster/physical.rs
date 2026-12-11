@@ -60,6 +60,14 @@ fn manifest_round_trips() {
 }
 
 #[test]
+fn wal_range_reads_manifest() {
+    let raw = br#"{"System-Identifier": 1, "WAL-Ranges": [{"Timeline": 1, "Start-LSN": "0/1000028", "End-LSN": "0/1000100"}, {"Timeline": 1, "Start-LSN": "0/2000028", "End-LSN": "0/2000100"}]}"#;
+    assert_eq!(manifest::wal_range(raw).unwrap(), (1, 0x2000028, 0x2000100));
+    assert!(manifest::wal_range(br#"{"WAL-Ranges": []}"#).is_err());
+    assert!(manifest::wal_range(b"not json").is_err());
+}
+
+#[test]
 fn system_identifier_reads_pg17_manifest() {
     let raw = manifest_fixture(7311234567890123456);
     assert_eq!(manifest::system_identifier(&raw), Some(7311234567890123456));
