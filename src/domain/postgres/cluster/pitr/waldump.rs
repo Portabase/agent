@@ -31,7 +31,7 @@ fn parse_commit_time(description: &str) -> Option<DateTime<Utc>> {
         .split_whitespace();
     let date = fields.next()?;
     let time = fields.next()?;
-    let zone = fields.next()?;
+    let zone = fields.next()?.trim_end_matches(';');
     let local = NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S%.f").ok()?;
     Some(local.and_utc() - chrono::Duration::seconds(offset_seconds(zone)?))
 }

@@ -182,6 +182,20 @@ rmgr: Transaction len (rec/tot):     34/    34, tx:        742, lsn: 0/03000098,
     }
 
     #[test]
+    fn waldump_reads_commits_followed_by_record_details() {
+        let commit = "desc: COMMIT 2026-12-11 10:00:00.000000 UTC; inval msgs: catcache 1";
+        let abort = "desc: ABORT 2026-12-11 10:00:01.000000 UTC; rels: base/5/16384";
+        assert_eq!(
+            parse_last_commit(commit).unwrap().to_rfc3339(),
+            "2026-12-11T10:00:00+00:00"
+        );
+        assert_eq!(
+            parse_last_commit(abort).unwrap().to_rfc3339(),
+            "2026-12-11T10:00:01+00:00"
+        );
+    }
+
+    #[test]
     fn waldump_reads_commits_in_utc_whatever_the_zone() {
         let output = "rmgr: Transaction len: 34, desc: COMMIT 2026-12-11 11:00:00.000000 CET";
         assert_eq!(
@@ -334,6 +348,7 @@ mod containers {
                 .batch_execute("CREATE TABLE marks (id int); INSERT INTO marks VALUES (1)")
                 .await
                 .unwrap();
+            client.batch_execute("CREATE TABLE marks_ddl (id int)").await.unwrap();
             let noted_at = Utc::now();
             switch_lsn(&client).await;
             client.batch_execute("INSERT INTO marks VALUES (2)").await.unwrap();
