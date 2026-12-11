@@ -60,7 +60,7 @@ pub fn resolve_backup_keys(status: &DatabaseStatus, edge_key_b64: &str) -> Resul
     serde_json::from_slice(&plaintext).map(Some).map_err(|e| format!("Failed to parse backup keys: {e}"))
 }
 
-fn decrypt_key(ciphertext: &str, edge_key_b64: &str) -> Result<String, String> {
+pub(crate) fn decrypt_key(ciphertext: &str, edge_key_b64: &str) -> Result<String, String> {
     let plaintext = decrypt_json_gcm(ciphertext, edge_key_b64).map_err(|e| format!("Failed to decrypt restore key: {e}"))?;
     serde_json::from_slice(&plaintext).map_err(|e| format!("Failed to parse restore key: {e}"))
 }
@@ -127,6 +127,7 @@ impl StatusService {
                     ping_status: reachable,
                     method: payload_method(db, local_ids),
                     pitr: payload_pitr(db, local_ids),
+                    log_stream: None,
                 })
             }))
             .await?;

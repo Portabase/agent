@@ -111,3 +111,117 @@ async fn every_request_is_signed_with_a_fresh_timestamp() {
     assert_eq!(requests.len(), 2);
     assert_ne!(timestamps[0], timestamps[1], "each call signs with its own timestamp");
 }
+
+fn declare_body() -> crate::services::api::models::agent::log_stream::LogArchiveDeclare {
+    crate::services::api::models::agent::log_stream::LogArchiveDeclare {
+        generated_id: "g".into(),
+        lineage: "7301:1".into(),
+        start_position: "100".into(),
+        end_position: "200".into(),
+        covered_until: chrono::Utc::now(),
+        last_commit_at: None,
+        gap: false,
+        meta: serde_json::json!({}),
+    }
+}
+
+#[tokio::test]
+async fn declare_conflict_returns_dashboard_cursor() {
+    use crate::services::api::models::agent::log_stream::DeclareOutcome;
+    let server = MockServer::start().await;
+    let route = format!("/agent/{AGENT_ID}/log-archive");
+    Mock::given(method("POST"))
+        .and(path(route.as_str()))
+        .respond_with(
+            ResponseTemplate::new(409)
+                .set_body_json(serde_json::json!({"cursor": {"position": "200", "lineage": "7301:1"}})),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(route.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "archiveId": "a1",
+            "copies": [
+                {"storageChannelId": "s1", "copyId": "c1"},
+                {"storageChannelId": "s2", "copyId": "c2"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let client = ApiClient::new(server.uri());
+    match client.log_archive_declare(AGENT_ID, &declare_body()).await.unwrap() {
+        DeclareOutcome::Conflict(Some(cursor)) => assert_eq!(cursor.position, "200"),
+        other => panic!("{other:?}"),
+    }
+    match client.log_archive_declare(AGENT_ID, &declare_body()).await.unwrap() {
+        DeclareOutcome::Declared(declared) => {
+            assert_eq!(declared.archive_id, "a1");
+            assert_eq!(declared.copies.len(), 2);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn restore_log_page_sends_offset_and_limit() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/agent/{AGENT_ID}/restore/r1/log-archives")))
+        .and(query_param("offset", "100"))
+        .and(query_param("limit", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "files": [{"url": "https://x", "size": 5, "startPosition": "1", "endPosition": "2"}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = ApiClient::new(server.uri());
+    let page = client.restore_log_page(AGENT_ID, "r1", 100, 100).await.unwrap();
+    assert_eq!(page.files.len(), 1);
+    assert_eq!(page.files[0].size.as_deref(), Some("5"));
+}
+
+#[tokio::test]
+async fn log_archive_copy_and_finish_hit_their_routes() {
+    use crate::services::api::models::agent::log_stream::{LogArchiveCopyUpdate, LogArchiveFinish};
+    let server = MockServer::start().await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("/agent/{AGENT_ID}/log-archive/a1/storage")))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("/agent/{AGENT_ID}/log-archive/a1")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"accepted": true, "cursor": null})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = ApiClient::new(server.uri());
+    client
+        .log_archive_copy(
+            AGENT_ID,
+            "a1",
+            &LogArchiveCopyUpdate {
+                generated_id: "g".into(),
+                copy_id: "c1".into(),
+                status: "success".into(),
+                path: "p".into(),
+                size: 1,
+                encryption_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    let finished = client
+        .log_archive_finish(AGENT_ID, "a1", &LogArchiveFinish { generated_id: "g".into(), status: "success".into() })
+        .await
+        .unwrap();
+    assert!(finished.accepted && finished.cursor.is_none());
+}

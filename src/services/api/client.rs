@@ -67,7 +67,7 @@ impl ApiClient {
             .expect("system clock before 1970")
             .as_secs()
             .to_string();
-        let signature = sign_request(agent_key, method.as_str(), &format!("/api{path}"), &timestamp, body);
+        let signature = sign_request(agent_key, method.as_str(), &format!("/api{}", path.split('?').next().unwrap_or(path)), &timestamp, body);
         request
             .header("X-Agent-Timestamp", timestamp)
             .header("X-Agent-Signature", signature)
