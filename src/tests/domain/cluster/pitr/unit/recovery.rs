@@ -195,7 +195,7 @@ async fn serve_archive(
 ) -> Value {
     let contents: Vec<(u64, Vec<u8>)> = segments
         .iter()
-        .map(|segment| (*segment, fake_segment_name(*segment)[8..].as_bytes().to_vec()))
+        .map(|segment| (*segment, fake_segment_name(*segment).as_bytes()[8..].to_vec()))
         .collect();
     serve_archive_holding(server, index, &contents, sealing).await
 }
