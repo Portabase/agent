@@ -245,6 +245,7 @@ rmgr: Transaction len (rec/tot):     34/    34, tx:        742, lsn: 0/03000098,
         use std::collections::HashMap;
         use std::path::{Path, PathBuf};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tempfile::TempDir;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -362,15 +363,30 @@ rmgr: Transaction len (rec/tot):     34/    34, tx:        742, lsn: 0/03000098,
             }
         }
 
-        struct Pages(Vec<Value>);
+        struct Pages {
+            files: Vec<Value>,
+            fetches: AtomicUsize,
+        }
 
         impl Respond for Pages {
             fn respond(&self, request: &Request) -> ResponseTemplate {
+                let fetch = self.fetches.fetch_add(1, Ordering::SeqCst) + 1;
                 let query: HashMap<String, String> =
                     request.url.query_pairs().into_owned().collect();
                 let offset: usize = query["offset"].parse().unwrap();
                 let limit: usize = query["limit"].parse().unwrap();
-                let files: Vec<&Value> = self.0.iter().skip(offset).take(limit).collect();
+                let files: Vec<Value> = self
+                    .files
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|file| {
+                        let mut signed = file.clone();
+                        signed["url"] =
+                            json!(format!("{}&fetch={fetch}", file["url"].as_str().unwrap()));
+                        signed
+                    })
+                    .collect();
                 ResponseTemplate::new(200).set_body_json(json!({ "files": files }))
             }
         }
@@ -463,18 +479,42 @@ rmgr: Transaction len (rec/tot):     34/    34, tx:        742, lsn: 0/03000098,
             messages: Vec<String>,
         }
 
-        async fn replay(server: &MockServer, files: Vec<Value>, logs: RestoreLogs) -> Replayed {
+        async fn replay(
+            server: &MockServer,
+            files: Vec<Value>,
+            logs: RestoreLogs,
+            link_max_age: Option<std::time::Duration>,
+        ) -> Replayed {
             Mock::given(method("GET"))
                 .and(path(PAGES_PATH))
-                .respond_with(Pages(files))
+                .respond_with(Pages {
+                    files,
+                    fetches: AtomicUsize::new(0),
+                })
                 .mount(server)
                 .await;
             let restore_root = TempDir::new().unwrap();
             let restored = restored_in(restore_root.path());
             let logger = Arc::new(JobLogger::new());
-            let outcome = RestoreService::new(api_context(server, master_key()))
-                .replay_logs(logs, &restored, restore_root.path(), logger.clone())
-                .await;
+            let service = RestoreService::new(api_context(server, master_key()));
+            let outcome = match link_max_age {
+                None => {
+                    service
+                        .replay_logs(logs, &restored, restore_root.path(), logger.clone())
+                        .await
+                }
+                Some(link_max_age) => {
+                    service
+                        .replay_logs_with_link_age(
+                            logs,
+                            &restored,
+                            restore_root.path(),
+                            logger.clone(),
+                            link_max_age,
+                        )
+                        .await
+                }
+            };
             Replayed {
                 restore_root,
                 restored,
@@ -495,6 +535,17 @@ rmgr: Transaction len (rec/tot):     34/    34, tx:        742, lsn: 0/03000098,
             std::fs::read_to_string(restored.data_dir.join("postgresql.auto.conf")).unwrap()
         }
 
+        async fn page_queries(server: &MockServer) -> Vec<String> {
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path() == PAGES_PATH)
+                .map(|request| request.url.query().unwrap_or_default().to_string())
+                .collect()
+        }
+
         #[tokio::test]
         async fn replay_pages_decrypts_and_places_segments() {
             let server = MockServer::start().await;
@@ -508,7 +559,7 @@ rmgr: Transaction len (rec/tot):     34/    34, tx:        742, lsn: 0/03000098,
                 files.push(serve_archive(&server, index, &[index as u64 + 1], sealing).await);
             }
 
-            let replayed = replay(&server, files, logs(101, false)).await;
+            let replayed = replay(&server, files, logs(101, false), None).await;
             replayed.outcome.unwrap();
 
             let wal_dir = replayed.restored.data_dir.join("pg_wal");
@@ -533,15 +584,73 @@ rmgr: Transaction len (rec/tot):     34/    34, tx:        742, lsn: 0/03000098,
                     "PostgreSQL replays WAL to the end of the archived WAL on first start, then opens read-write.",
                 ]
             );
-            let page_queries: Vec<String> = server
+            assert_eq!(
+                page_queries(&server).await,
+                ["offset=0&limit=100", "offset=100&limit=100"]
+            );
+            assert_only_data_dir_left(replayed.restore_root.path());
+        }
+
+        #[tokio::test]
+        async fn replay_refreshes_links_older_than_the_limit() {
+            let server = MockServer::start().await;
+            let mut files = Vec::new();
+            for index in 0..3 {
+                files.push(serve_archive(&server, index, &[index as u64 + 1], Sealing::Plain).await);
+            }
+
+            let replayed = replay(
+                &server,
+                files,
+                logs(3, false),
+                Some(std::time::Duration::ZERO),
+            )
+            .await;
+            replayed.outcome.unwrap();
+
+            assert_eq!(
+                page_queries(&server).await,
+                ["offset=0&limit=100", "offset=1&limit=2", "offset=2&limit=1"]
+            );
+            let downloads: Vec<(String, String)> = server
                 .received_requests()
                 .await
                 .unwrap()
                 .iter()
-                .filter(|request| request.url.path() == PAGES_PATH)
-                .map(|request| request.url.query().unwrap_or_default().to_string())
+                .filter(|request| request.url.path().starts_with("/wal/"))
+                .map(|request| {
+                    let index = request.url.path().split('/').nth(2).unwrap().to_string();
+                    let fetch = request
+                        .url
+                        .query_pairs()
+                        .find(|(name, _)| name == "fetch")
+                        .unwrap()
+                        .1
+                        .into_owned();
+                    (index, fetch)
+                })
                 .collect();
-            assert_eq!(page_queries, ["offset=0&limit=100", "offset=100&limit=100"]);
+            assert_eq!(
+                downloads,
+                [
+                    ("0".to_string(), "1".to_string()),
+                    ("1".to_string(), "2".to_string()),
+                    ("2".to_string(), "3".to_string()),
+                ]
+            );
+            assert_eq!(
+                std::fs::read_dir(replayed.restored.data_dir.join("pg_wal"))
+                    .unwrap()
+                    .count(),
+                3
+            );
+            assert_eq!(
+                replayed.messages,
+                [
+                    "Downloaded WAL archives 1-3 of 3",
+                    "PostgreSQL replays WAL to the end of the archived WAL on first start, then opens read-write.",
+                ]
+            );
             assert_only_data_dir_left(replayed.restore_root.path());
         }
 
@@ -551,7 +660,7 @@ rmgr: Transaction len (rec/tot):     34/    34, tx:        742, lsn: 0/03000098,
             logs: RestoreLogs,
             expected: &str,
         ) {
-            let replayed = replay(server, files, logs).await;
+            let replayed = replay(server, files, logs, None).await;
             let error = format!("{:#}", replayed.outcome.unwrap_err());
             assert!(error.contains(expected), "{error}");
             assert!(!error.contains(SECRET), "{error}");

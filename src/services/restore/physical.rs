@@ -18,13 +18,15 @@ use crate::utils::compress::decompress_large_tar_gz;
 use crate::utils::file::decrypt_file_stream_gcm;
 use crate::utils::locks::{DbOpLock, FileLock};
 use anyhow::{Context, Result, bail, ensure};
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const LOG_PAGE_LIMIT: u64 = 100;
+const SIGNED_LINK_MAX_AGE: Duration = Duration::from_secs(600);
 
 impl RestoreService {
     pub async fn execute_physical_restore(
@@ -121,49 +123,54 @@ impl RestoreService {
         restore_root: &Path,
         logger: Arc<JobLogger>,
     ) -> Result<()> {
+        self.replay_logs_with_link_age(logs, restored, restore_root, logger, SIGNED_LINK_MAX_AGE)
+            .await
+    }
+
+    pub(crate) async fn replay_logs_with_link_age(
+        &self,
+        logs: RestoreLogs,
+        restored: &RestoredCluster,
+        restore_root: &Path,
+        logger: Arc<JobLogger>,
+        link_max_age: Duration,
+    ) -> Result<()> {
         let work_dir = TempDir::new_in(restore_root)?;
         let segments_dir = work_dir.path().join("segments");
         tokio::fs::create_dir(&segments_dir).await?;
+        let mut pending = VecDeque::new();
+        let mut fetched_at = Instant::now();
         let mut offset = 0;
         while offset < logs.count {
-            let page_start = offset;
-            let expected = (logs.count - offset).min(LOG_PAGE_LIMIT);
-            let mut page = self
-                .ctx
-                .api
-                .restore_log_page(
-                    &self.ctx.edge_key.agent_id,
-                    &logs.restoration_id,
-                    offset,
-                    LOG_PAGE_LIMIT,
-                )
+            if pending.is_empty() || fetched_at.elapsed() > link_max_age {
+                let (limit, expected) = match pending.len() as u64 {
+                    0 => (LOG_PAGE_LIMIT, (logs.count - offset).min(LOG_PAGE_LIMIT)),
+                    remaining => (remaining, remaining),
+                };
+                pending = self.log_page(&logs, offset, limit, expected).await?.into();
+                fetched_at = Instant::now();
+            }
+            let file = pending
+                .pop_front()
+                .context("the dashboard sent an empty WAL archive page")?;
+            let archive_dir = work_dir.path().join(offset.to_string());
+            tokio::fs::create_dir(&archive_dir).await?;
+            let archive = self
+                .download_log_archive(file, &archive_dir, logs.encryption_required)
                 .await?;
-            if page.files.len() as u64 != expected {
-                bail!(
-                    "The dashboard sent {} WAL archive(s) from offset {offset} instead of {expected}",
-                    page.files.len()
+            extract_segments(archive, segments_dir.clone()).await?;
+            tokio::fs::remove_dir_all(&archive_dir).await?;
+            offset += 1;
+            if offset % LOG_PAGE_LIMIT == 0 || offset == logs.count {
+                logger.log(
+                    "info",
+                    format!(
+                        "Downloaded WAL archives {}-{offset} of {}",
+                        (offset - 1) / LOG_PAGE_LIMIT * LOG_PAGE_LIMIT + 1,
+                        logs.count
+                    ),
                 );
             }
-            resolve_log_page_keys(&mut page, &self.ctx.edge_key.master_key_b64)
-                .map_err(anyhow::Error::msg)?;
-            for file in page.files {
-                let archive_dir = work_dir.path().join(offset.to_string());
-                tokio::fs::create_dir(&archive_dir).await?;
-                let archive = self
-                    .download_log_archive(file, &archive_dir, logs.encryption_required)
-                    .await?;
-                extract_segments(archive, segments_dir.clone()).await?;
-                tokio::fs::remove_dir_all(&archive_dir).await?;
-                offset += 1;
-            }
-            logger.log(
-                "info",
-                format!(
-                    "Downloaded WAL archives {}-{offset} of {}",
-                    page_start + 1,
-                    logs.count
-                ),
-            );
         }
 
         let segments = archived_segments(&segments_dir)?;
@@ -196,6 +203,34 @@ impl RestoreService {
             ),
         );
         Ok(())
+    }
+
+    async fn log_page(
+        &self,
+        logs: &RestoreLogs,
+        offset: u64,
+        limit: u64,
+        expected: u64,
+    ) -> Result<Vec<RestoreLogFile>> {
+        let mut page = self
+            .ctx
+            .api
+            .restore_log_page(
+                &self.ctx.edge_key.agent_id,
+                &logs.restoration_id,
+                offset,
+                limit,
+            )
+            .await?;
+        if page.files.len() as u64 != expected {
+            bail!(
+                "The dashboard sent {} WAL archive(s) from offset {offset} instead of {expected}",
+                page.files.len()
+            );
+        }
+        resolve_log_page_keys(&mut page, &self.ctx.edge_key.master_key_b64)
+            .map_err(anyhow::Error::msg)?;
+        Ok(page.files)
     }
 
     async fn download_log_archive(
