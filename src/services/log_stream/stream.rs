@@ -2,7 +2,7 @@ use super::ship::{self, ShipOutcome};
 use super::{ShipLimits, spool_dir};
 use crate::core::context::Context;
 use crate::domain::postgres::cluster::pitr::checks::{RequirementError, StreamFacts, preflight};
-use crate::domain::postgres::cluster::pitr::position::lineage;
+use crate::domain::postgres::cluster::pitr::position::{format_lsn, lineage, parse_lsn};
 use crate::domain::postgres::cluster::pitr::reconcile::decide;
 use crate::domain::postgres::cluster::pitr::spool::{complete_segments, total_bytes};
 use crate::domain::postgres::cluster::pitr::{
@@ -129,10 +129,6 @@ fn slot_in_use(error: &anyhow::Error) -> bool {
     })
 }
 
-fn needs_the_user(error: &anyhow::Error) -> bool {
-    error.is::<RequirementError>() || slot_in_use(error)
-}
-
 fn update(report: &Mutex<LogStreamReport>, change: impl FnOnce(&mut LogStreamReport)) {
     if let Ok(mut report) = report.lock() {
         change(&mut report);
@@ -186,13 +182,21 @@ pub async fn run(
                     "Log stream {}: the dashboard holds another cursor, restarting",
                     cfg.generated_id
                 );
+                if unacknowledged {
+                    record_failure(
+                        &report,
+                        &cfg.generated_id,
+                        anyhow!("The dashboard keeps rejecting the archives: it holds another position"),
+                        Some(LogStreamState::Stalled),
+                    );
+                }
                 stream.covered_until = cursor.as_ref().and_then(|cursor| cursor.covered_until);
                 stream.cursor = cursor.and_then(cursor_facts);
                 stream.gap = false;
             }
             Interruption::Setup(error) => {
-                let state =
-                    (needs_the_user(&error) || unacknowledged).then_some(LogStreamState::Broken);
+                let state = (error.is::<RequirementError>() || unacknowledged)
+                    .then_some(LogStreamState::Broken);
                 record_failure(&report, &cfg.generated_id, error, state)
             }
             Interruption::Receiver(error) => record_failure(
@@ -313,9 +317,26 @@ async fn prepare(
     let lineage = lineage(facts.system_identifier, facts.timeline);
     let client = connect(cfg).await?;
     let durable = durable_slot(&cfg.generated_id);
+    if let Some(cursor) = stream.cursor.as_ref().filter(|cursor| cursor.lineage == lineage) {
+        let flush = parse_lsn(
+            &client
+                .query_one("SELECT pg_current_wal_flush_lsn()::text", &[])
+                .await?
+                .try_get::<_, String>(0)?,
+        )?;
+        if cursor.position > flush {
+            return Err(RequirementError(format!(
+                "The server's WAL ({}) is behind the archived position ({}): the source was restored or rolled back. Take a new full backup and turn point-in-time recovery off and on again.",
+                format_lsn(flush),
+                format_lsn(cursor.position)
+            ))
+            .into());
+        }
+    }
     let slot = slots::state(&client, &durable).await?;
     match decide(stream.cursor.as_ref(), slot.as_ref(), &lineage) {
         Reconciliation::CreateFresh => {
+            slots::drop_if_exists(&client, &durable).await?;
             slots::create_durable(&client, &durable).await?;
         }
         Reconciliation::Resume => {}
