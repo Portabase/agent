@@ -25,10 +25,12 @@ fn offset_seconds(zone: &str) -> Option<i64> {
 }
 
 fn parse_commit_time(description: &str) -> Option<DateTime<Utc>> {
-    let mut fields = description
-        .strip_prefix("COMMIT ")
-        .or_else(|| description.strip_prefix("ABORT "))?
-        .split_whitespace();
+    let stamp = match description.split_once(' ')? {
+        ("COMMIT" | "ABORT", stamp) => stamp,
+        ("COMMIT_PREPARED" | "ABORT_PREPARED", prepared) => prepared.split_once(": ")?.1,
+        _ => return None,
+    };
+    let mut fields = stamp.split_whitespace();
     let date = fields.next()?;
     let time = fields.next()?;
     let zone = fields.next()?.trim_end_matches(';');
