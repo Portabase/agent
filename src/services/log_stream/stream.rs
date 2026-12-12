@@ -164,12 +164,11 @@ pub fn record_failure(
     let message = format!("{error:#}");
     warn!("Log stream {generated_id}: {message}");
     update(report, |report| {
-        if report.state != LogStreamState::Broken {
+        let next = state.unwrap_or(report.state);
+        if report.state != LogStreamState::Broken || next != LogStreamState::Broken {
             report.error = Some(message);
         }
-        if let Some(state) = state {
-            report.state = state;
-        }
+        report.state = next;
     });
 }
 

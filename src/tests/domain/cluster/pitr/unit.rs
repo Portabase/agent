@@ -591,6 +591,17 @@ fn a_broken_stream_keeps_the_error_that_broke_it() {
     assert_eq!(broken.state, LogStreamState::Broken);
     assert_eq!(broken.error.as_deref(), Some("the cause"));
 
+    let recovered = report(LogStreamState::Broken, "the cause");
+    record_failure(
+        &recovered,
+        "source",
+        anyhow::anyhow!("a later ship failure"),
+        Some(LogStreamState::Stalled),
+    );
+    let recovered = recovered.into_inner().unwrap();
+    assert_eq!(recovered.state, LogStreamState::Stalled);
+    assert_eq!(recovered.error.as_deref(), Some("a later ship failure"));
+
     let stalled = report(LogStreamState::Stalled, "an earlier failure");
     record_failure(
         &stalled,
