@@ -10,6 +10,7 @@ use crate::services::api::models::agent::log_stream::{
 use crate::services::api::models::agent::status::DatabaseStatus;
 use crate::services::config::{DatabaseConfig, DatabasesConfig, pitr_enabled};
 use crate::settings::CONFIG;
+use anyhow::anyhow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -108,7 +109,7 @@ impl LogStreamService {
             .cloned()
             .collect();
         for generated_id in absent {
-            self.stop(&generated_id, false);
+            self.forget(generated_id);
         }
     }
 
@@ -227,12 +228,35 @@ impl LogStreamService {
         );
     }
 
+    fn forget(&mut self, generated_id: String) {
+        self.stop(&generated_id, false);
+        warn!(
+            "The source {generated_id} is no longer in the dashboard's answer: its log stream stopped; drop the replication slots {} and {} on its server if they remain",
+            durable_slot(&generated_id),
+            work_slot(&generated_id)
+        );
+        let previous = self.finishing.remove(&generated_id);
+        let spool = spool_dir(&generated_id);
+        let cleanup = tokio::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            if let Err(error) = tokio::fs::remove_dir_all(&spool).await
+                && error.kind() != ErrorKind::NotFound
+            {
+                warn!("Cannot remove {}: {error}", spool.display());
+            }
+        });
+        self.finishing.insert(generated_id, cleanup);
+    }
+
     fn drop_stream(&mut self, generated_id: &str, cfg: Option<DatabaseConfig>) {
         if let Some(job) = self.drops.get(generated_id)
             && (!job.handle.is_finished() || snapshot(&job.report).state == LogStreamState::Stopped)
         {
             return;
         }
+        let cfg = cfg.or_else(|| self.tasks.get(generated_id).map(|task| task.cfg.clone()));
         let last_error = self
             .drops
             .remove(generated_id)
@@ -293,17 +317,16 @@ async fn drop_slots_and_spool(
     cfg: Option<&DatabaseConfig>,
     generated_id: &str,
 ) -> anyhow::Result<()> {
-    if let Some(cfg) = cfg {
-        let client = connect(cfg).await?;
-        for slot in [work_slot(generated_id), durable_slot(generated_id)] {
-            let mut attempt = 1;
-            while let Err(error) = slots::drop_if_exists(&client, &slot).await {
-                if attempt == DROP_ATTEMPTS {
-                    return Err(error);
-                }
-                attempt += 1;
-                tokio::time::sleep(DROP_RETRY_DELAY).await;
+    let cfg = cfg.ok_or_else(|| anyhow!("no connection settings for this source"))?;
+    let client = connect(cfg).await?;
+    for slot in [work_slot(generated_id), durable_slot(generated_id)] {
+        let mut attempt = 1;
+        while let Err(error) = slots::drop_if_exists(&client, &slot).await {
+            if attempt == DROP_ATTEMPTS {
+                return Err(error);
             }
+            attempt += 1;
+            tokio::time::sleep(DROP_RETRY_DELAY).await;
         }
     }
     match tokio::fs::remove_dir_all(spool_dir(generated_id)).await {
