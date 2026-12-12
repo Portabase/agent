@@ -7,24 +7,32 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VERSIONS="17 18 19"
+PGDG_FINGERPRINT="B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8"
 ARCHES=("$@")
 [ ${#ARCHES[@]} -gt 0 ] || ARCHES=(amd64 arm64)
 
 for arch in "${ARCHES[@]}"; do
   docker run --rm --platform "linux/$arch" \
-    -e VERSIONS="$VERSIONS" -e ARCH="$arch" \
+    -e VERSIONS="$VERSIONS" -e ARCH="$arch" -e FINGERPRINT="$PGDG_FINGERPRINT" -e OWNER="$(id -u):$(id -g)" \
     -v "$REPO_ROOT/assets/tools/$arch/postgresql:/out" \
-    debian:trixie bash -euo pipefail -c '
+    debian:bookworm bash -euo pipefail -c '
       apt-get update -qq
-      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates >/dev/null
-      curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /etc/apt/trusted.gpg.d/pgdg.asc
-      echo "deb https://apt.postgresql.org/pub/repos/apt trixie-pgdg main" > /etc/apt/sources.list.d/pgdg.list
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates gnupg >/dev/null
+      curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /tmp/pgdg.asc
+      fingerprint="$(gpg --show-keys --with-colons /tmp/pgdg.asc | awk -F: "/^fpr:/ { print \$10; exit }")"
+      if [ "$fingerprint" != "$FINGERPRINT" ]; then
+        echo "unexpected PGDG key fingerprint: $fingerprint" >&2
+        exit 1
+      fi
+      install -m 644 /tmp/pgdg.asc /etc/apt/trusted.gpg.d/pgdg.asc
+      echo "deb https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list
       apt-get update -qq
       cd "$(mktemp -d)"
       for v in $VERSIONS; do
         apt-get download "postgresql-$v" >/dev/null
         dpkg-deb -x "postgresql-$v"_*.deb "extract-$v"
         install -D -m 755 "extract-$v/usr/lib/postgresql/$v/bin/pg_waldump" "/out/postgresql-$v/bin/pg_waldump"
+        chown "$OWNER" "/out/postgresql-$v/bin/pg_waldump"
         echo "$ARCH postgresql-$v <- $(ls "postgresql-$v"_*.deb)"
         ldd "/out/postgresql-$v/bin/pg_waldump"
       done
