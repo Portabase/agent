@@ -1,6 +1,7 @@
 use super::position::parse_segment_file_name;
 use anyhow::Result;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +21,11 @@ pub fn complete_segments(dir: &Path, segment_size: u64) -> Result<Vec<Segment>> 
         let Some((timeline, start)) = parse_segment_file_name(&name, segment_size) else {
             continue;
         };
-        let metadata = entry.metadata()?;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
         if !metadata.is_file() {
             continue;
         }
