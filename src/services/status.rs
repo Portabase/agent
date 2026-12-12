@@ -3,7 +3,7 @@
 use crate::core::context::Context;
 use crate::domain::factory::DatabaseFactory;
 use crate::services::api::endpoints::status::DatabasePayload;
-use crate::services::api::models::agent::log_stream::LogStreamReport;
+use crate::services::api::models::agent::log_stream::{LogStreamReport, RestoreLogPage};
 use crate::services::api::models::agent::status::DatabaseStatus;
 use crate::services::api::models::agent::status::DatabaseStorage;
 use crate::services::api::models::agent::status::PingResult;
@@ -72,6 +72,15 @@ pub fn resolve_restore_keys(status: &mut DatabaseStatus, edge_key_b64: &str) -> 
         restore.key_b64 = Some(decrypt_key(ciphertext, edge_key_b64)?);
     }
     for file in restore.files.iter_mut() {
+        if let Some(ciphertext) = file.key_ciphertext.as_deref() {
+            file.key_b64 = Some(decrypt_key(ciphertext, edge_key_b64)?);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_log_page_keys(page: &mut RestoreLogPage, edge_key_b64: &str) -> Result<(), String> {
+    for file in page.files.iter_mut() {
         if let Some(ciphertext) = file.key_ciphertext.as_deref() {
             file.key_b64 = Some(decrypt_key(ciphertext, edge_key_b64)?);
         }

@@ -205,7 +205,7 @@ async fn wait_for_run(
     }
 }
 
-async fn write_bundle(run: &[Segment], bundle: &Path) -> Result<()> {
+pub(crate) async fn write_bundle(run: &[Segment], bundle: &Path) -> Result<()> {
     let run = run.to_vec();
     let bundle = bundle.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {

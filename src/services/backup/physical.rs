@@ -86,7 +86,7 @@ impl BackupService {
         Ok(())
     }
 
-    async fn take_physical_backup(
+    pub(crate) async fn take_physical_backup(
         &self,
         db_cfg: &DatabaseConfig,
         generated_id: &str,

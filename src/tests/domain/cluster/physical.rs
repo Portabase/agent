@@ -226,7 +226,7 @@ fn incremental_decision(parent_manifest: &[u8]) -> Decision {
     }
 }
 
-fn log_messages(logger: Arc<JobLogger>) -> Vec<String> {
+pub(super) fn log_messages(logger: Arc<JobLogger>) -> Vec<String> {
     Arc::try_unwrap(logger)
         .unwrap()
         .into_entries()
@@ -525,7 +525,7 @@ fn compression_falls_back_on_any_failure() {
 
 const RESTORE_PATH_REFUSAL: &str = "RESTORE_PATH is not set or not writable; a physical restore needs a folder shared with the host (see https://portabase.io/docs/agent/db/postgresql#physical-incremental-backups)";
 
-fn api_context(server: &MockServer, master_key_b64: String) -> Arc<Context> {
+pub(super) fn api_context(server: &MockServer, master_key_b64: String) -> Arc<Context> {
     Arc::new(Context {
         edge_key: EdgeKey {
             server_url: server.uri(),
@@ -593,7 +593,7 @@ async fn restore_refuses_without_restore_path() {
         key_ciphertext: None,
         key_b64: None,
     }];
-    service.execute_physical_restore(cfg, files).await.unwrap();
+    service.execute_physical_restore(cfg, files, None).await.unwrap();
 
     let requests = server.received_requests().await.unwrap();
     let report: Value = requests
@@ -715,7 +715,7 @@ async fn backup_chain(cfg: &DatabaseConfig) -> (Vec<PathBuf>, Vec<TempDir>) {
 }
 
 /// Where the official postgres image expects the restored directory (18+ keeps PGDATA at <major>/docker).
-async fn image_mount(restored: &RestoredCluster) -> (String, String) {
+pub(super) async fn image_mount(restored: &RestoredCluster) -> (String, String) {
     if restored.major >= 18 {
         let volume = restored.data_dir.parent().and_then(Path::parent).unwrap();
         (host_path(volume).await, "/var/lib/postgresql".to_string())
@@ -874,7 +874,7 @@ async fn encrypted_chain_restores() {
     let restore_root = shared_tempdir("pg-restore-");
     let logger = Arc::new(JobLogger::new());
     let restored = service
-        .rebuild_chain(files, restore_root.path(), GENERATED_ID, logger.clone())
+        .rebuild_chain(files, restore_root.path(), GENERATED_ID, None, logger.clone())
         .await
         .unwrap();
     assert_eq!(std::fs::read_dir(restore_root.path()).unwrap().count(), 1);

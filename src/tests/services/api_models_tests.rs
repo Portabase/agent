@@ -295,7 +295,7 @@ fn resolve_restore_storage_rejects_a_bad_ciphertext() {
     assert!(status.data.restore.storage.is_none());
 }
 
-fn encrypt_json_gcm(plaintext: &[u8], master_key_b64: &str) -> String {
+pub(crate) fn encrypt_json_gcm(plaintext: &[u8], master_key_b64: &str) -> String {
     use aes_gcm::aead::{Aead, KeyInit};
     use aes_gcm::{Aes256Gcm, Key, Nonce};
     use base64::{engine::general_purpose, Engine};
