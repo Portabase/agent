@@ -34,6 +34,16 @@ mod unit {
 
     const SEGMENT_SIZE: u64 = 16 * 1024 * 1024;
 
+    #[test]
+    fn a_rejection_never_downgrades_a_broken_stream() {
+        use crate::services::api::models::agent::log_stream::LogStreamState;
+        use crate::services::log_stream::stream::rejection_state;
+        assert_eq!(rejection_state(LogStreamState::Broken), None);
+        for current in [LogStreamState::Starting, LogStreamState::Streaming, LogStreamState::Stalled] {
+            assert_eq!(rejection_state(current), Some(LogStreamState::Stalled));
+        }
+    }
+
     fn slot(restart_lsn: Option<u64>, wal_status: Option<&str>) -> SlotState {
         SlotState {
             restart_lsn,
@@ -1973,6 +1983,58 @@ mod containers {
         }
 
         #[tokio::test]
+        async fn failed_drop_keeps_its_connection_settings_for_retries() {
+            let source = source().await;
+            let generated_id = source.cfg.generated_id.clone();
+            let configs = DatabasesConfig { databases: vec![source.cfg.clone()] };
+            let mut service = LogStreamService::new(source.ctx.clone());
+            service.reconcile(&[status(&source.cfg, "stream")], &configs);
+            eventually("the receiver", 30, async || source.receiving().await).await;
+
+            let proxied_port = free_port();
+            let proxied = DatabaseConfig { port: proxied_port, ..source.cfg.clone() };
+            let no_config = DatabasesConfig { databases: vec![] };
+            service.reconcile(
+                &[status(&proxied, "drop")],
+                &DatabasesConfig { databases: vec![proxied.clone()] },
+            );
+            eventually("the first drop failed", 30, async || {
+                service.reports()[&generated_id].error.is_some()
+            })
+            .await;
+            let first_error = service.reports()[&generated_id].error.clone().unwrap();
+
+            service.reconcile(&[status(&proxied, "drop")], &no_config);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let retried = service.reports()[&generated_id].clone();
+            assert!(!retried.error.as_deref().unwrap().contains("no connection settings"), "{retried:?}");
+            assert_ne!(retried.state, LogStreamState::Stopped);
+            assert!(source.slot(&durable_slot(&generated_id)).await.is_some(), "{first_error}");
+
+            let forwarded = tokio::net::TcpListener::bind(("127.0.0.1", proxied_port)).await.unwrap();
+            let upstream = (source.cfg.host.clone(), source.cfg.port);
+            let forwarder = tokio::spawn(async move {
+                loop {
+                    let (mut inbound, _) = forwarded.accept().await.unwrap();
+                    let upstream = upstream.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut outbound) = tokio::net::TcpStream::connect(upstream).await {
+                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                }
+            });
+            service.reconcile(&[status(&proxied, "drop")], &no_config);
+            eventually("both slots dropped through the captured settings", 60, async || {
+                source.slot(&durable_slot(&generated_id)).await.is_none()
+                    && source.slot(&work_slot(&generated_id)).await.is_none()
+                    && service.reports()[&generated_id].state == LogStreamState::Stopped
+            })
+            .await;
+            forwarder.abort();
+        }
+
+        #[tokio::test]
         async fn second_stream_on_same_source_reports_broken() {
             let source = source().await;
             let configs = DatabasesConfig { databases: vec![source.cfg.clone()] };
@@ -2029,7 +2091,7 @@ mod containers {
             assert!(error.starts_with("The server's WAL ("), "{error}");
             assert!(
                 error.ends_with(&format!(
-                    ") is behind the archived position ({}): the source was restored or rolled back. Take a new full backup and turn point-in-time recovery off and on again.",
+                    ") is behind the archived position ({}): the source was restored or rolled back. Turn point-in-time recovery off and on again, then take a new full backup.",
                     format_lsn(ahead)
                 )),
                 "{error}"

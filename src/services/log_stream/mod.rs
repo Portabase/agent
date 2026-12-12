@@ -55,6 +55,7 @@ struct StreamTask {
 }
 
 struct DropJob {
+    cfg: Option<DatabaseConfig>,
     handle: JoinHandle<()>,
     report: Arc<Mutex<LogStreamReport>>,
 }
@@ -256,11 +257,11 @@ impl LogStreamService {
         {
             return;
         }
-        let cfg = cfg.or_else(|| self.tasks.get(generated_id).map(|task| task.cfg.clone()));
-        let last_error = self
-            .drops
-            .remove(generated_id)
-            .and_then(|job| snapshot(&job.report).error);
+        let previous_job = self.drops.remove(generated_id);
+        let cfg = cfg
+            .or_else(|| previous_job.as_ref().and_then(|job| job.cfg.clone()))
+            .or_else(|| self.tasks.get(generated_id).map(|task| task.cfg.clone()));
+        let last_error = previous_job.and_then(|job| snapshot(&job.report).error);
         let last_report = self
             .cancel_task(generated_id)
             .or_else(|| self.stopped.remove(generated_id));
@@ -278,6 +279,7 @@ impl LogStreamService {
         let handle = tokio::spawn({
             let generated_id = generated_id.to_string();
             let report = report.clone();
+            let cfg = cfg.clone();
             async move {
                 if let Some(previous) = previous {
                     let _ = previous.await;
@@ -301,8 +303,14 @@ impl LogStreamService {
                 }
             }
         });
-        self.drops
-            .insert(generated_id.to_string(), DropJob { handle, report });
+        self.drops.insert(
+            generated_id.to_string(),
+            DropJob {
+                cfg,
+                handle,
+                report,
+            },
+        );
     }
 }
 

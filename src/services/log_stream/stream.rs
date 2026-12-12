@@ -135,6 +135,10 @@ fn update(report: &Mutex<LogStreamReport>, change: impl FnOnce(&mut LogStreamRep
     }
 }
 
+pub fn rejection_state(current: LogStreamState) -> Option<LogStreamState> {
+    (current != LogStreamState::Broken).then_some(LogStreamState::Stalled)
+}
+
 fn record_failure(
     report: &Mutex<LogStreamReport>,
     generated_id: &str,
@@ -183,13 +187,17 @@ pub async fn run(
                     cfg.generated_id
                 );
                 if unacknowledged {
+                    let current = report
+                        .lock()
+                        .map(|report| report.state)
+                        .unwrap_or(LogStreamState::Stalled);
                     record_failure(
                         &report,
                         &cfg.generated_id,
                         anyhow!(
                             "The dashboard keeps rejecting the archives: it holds another position"
                         ),
-                        Some(LogStreamState::Stalled),
+                        rejection_state(current),
                     );
                 }
                 stream.covered_until = cursor.as_ref().and_then(|cursor| cursor.covered_until);
@@ -332,7 +340,7 @@ async fn prepare(
         )?;
         if cursor.position > flush {
             return Err(RequirementError(format!(
-                "The server's WAL ({}) is behind the archived position ({}): the source was restored or rolled back. Take a new full backup and turn point-in-time recovery off and on again.",
+                "The server's WAL ({}) is behind the archived position ({}): the source was restored or rolled back. Turn point-in-time recovery off and on again, then take a new full backup.",
                 format_lsn(flush),
                 format_lsn(cursor.position)
             ))
