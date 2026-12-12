@@ -378,6 +378,33 @@ fn wal_segment_size_must_be_a_power_of_two() {
     assert_eq!(segment_size(1_048_576).unwrap(), 1_048_576);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_receiver_dies_with_the_thread_that_started_it() {
+    use crate::services::log_stream::stream::die_with_parent;
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = std::thread::spawn(|| {
+        let mut command = std::process::Command::new("sleep");
+        command.arg("60");
+        die_with_parent(&mut command);
+        command.spawn().unwrap()
+    })
+    .join()
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("the child outlived the thread that started it");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+}
+
 fn unreachable_source() -> crate::services::config::DatabaseConfig {
     use crate::services::config::{DatabaseConfig, DbType};
     DatabaseConfig {

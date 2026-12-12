@@ -59,7 +59,10 @@ struct Receiver {
 impl Receiver {
     fn start(cfg: &DatabaseConfig, facts: &StreamFacts, spool: &Path) -> Result<Self> {
         let program = select_pg_path(&facts.major.to_string()).join("pg_receivewal");
-        let mut child = Command::new(&program)
+        let mut command = Command::new(&program);
+        #[cfg(target_os = "linux")]
+        die_with_parent(command.as_std_mut());
+        let mut child = command
             .arg("-D")
             .arg(spool)
             .arg(format!("--slot={}", work_slot(&cfg.generated_id)))
@@ -110,6 +113,19 @@ impl Receiver {
             }
             Err(error) => Some(error.into()),
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn die_with_parent(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        command.pre_exec(|| {
+            match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        });
     }
 }
 
