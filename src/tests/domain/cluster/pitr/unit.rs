@@ -324,11 +324,58 @@ fn spool_listing_skips_segments_removed_while_listing() {
 
 #[test]
 fn waldump_reads_commits_in_utc_whatever_the_zone() {
-    let output = "rmgr: Transaction len: 34, desc: COMMIT 2026-12-11 11:00:00.000000 CET";
+    let output = "rmgr: Transaction len: 34, desc: COMMIT 2026-12-11 11:00:00.000000 +01";
     assert_eq!(
         parse_last_commit(output).unwrap().to_rfc3339(),
         "2026-12-11T10:00:00+00:00"
     );
+}
+
+#[test]
+fn waldump_reads_only_utc_gmt_and_numeric_zones() {
+    for (zone, expected) in [
+        ("UTC", Some("2026-12-11T10:00:00+00:00")),
+        ("GMT", Some("2026-12-11T10:00:00+00:00")),
+        ("-02:30", Some("2026-12-11T12:30:00+00:00")),
+        ("CET", None),
+    ] {
+        let line = format!("desc: COMMIT 2026-12-11 10:00:00.000000 {zone}");
+        assert_eq!(
+            parse_last_commit(&line).map(|commit| commit.to_rfc3339()).as_deref(),
+            expected,
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn grant_suggestion_quotes_role_names_that_need_it() {
+    use crate::domain::postgres::cluster::pitr::checks::quote_identifier;
+    for (name, quoted) in [
+        ("limited", "limited"),
+        ("_backup_2", "_backup_2"),
+        ("Backup", "\"Backup\""),
+        ("2backup", "\"2backup\""),
+        ("backup-agent", "\"backup-agent\""),
+        ("odd\"name", "\"odd\"\"name\""),
+    ] {
+        assert_eq!(quote_identifier(name), quoted);
+    }
+}
+
+#[test]
+fn wal_segment_size_must_be_a_power_of_two() {
+    use crate::domain::postgres::cluster::pitr::checks::{RequirementError, segment_size};
+    for setting in [0, -16_777_216, 3, 16_777_215] {
+        let error = segment_size(setting).unwrap_err();
+        assert!(error.is::<RequirementError>());
+        assert_eq!(
+            error.to_string(),
+            format!("Unsupported wal_segment_size {setting}: it must be a power of two")
+        );
+    }
+    assert_eq!(segment_size(16_777_216).unwrap(), 16_777_216);
+    assert_eq!(segment_size(1_048_576).unwrap(), 1_048_576);
 }
 
 fn unreachable_source() -> crate::services::config::DatabaseConfig {

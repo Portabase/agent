@@ -3,12 +3,11 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use std::path::Path;
 use tokio::process::Command;
+use tracing::debug;
 
 fn offset_seconds(zone: &str) -> Option<i64> {
     match zone {
         "UTC" | "GMT" => Some(0),
-        "CET" => Some(3600),
-        "CEST" => Some(7200),
         _ => {
             let sign = match zone.chars().next()? {
                 '+' => 1,
@@ -57,6 +56,14 @@ pub async fn last_commit(bin_dir: &Path, run: &[Segment]) -> Result<Option<DateT
             .with_context(|| format!("Cannot run {}", waldump.display()))?;
         if let Some(commit) = parse_last_commit(&String::from_utf8_lossy(&output.stdout)) {
             return Ok(Some(commit));
+        }
+        if !output.status.success() {
+            debug!(
+                "pg_waldump found no commit in {} ({}): {}",
+                segment.path.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
     }
     Ok(None)

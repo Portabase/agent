@@ -6,8 +6,9 @@ use crate::domain::postgres::cluster::pitr::{durable_slot, slots, work_slot};
 use crate::domain::postgres::connection::{self, select_pg_path};
 use crate::services::config::DatabaseConfig;
 use crate::tests::init_tracing_for_test;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::process::Command;
+use std::time::SystemTime;
 use tempfile::TempDir;
 
 const TAGS: [&str; 2] = ["17", "18"];
@@ -60,9 +61,12 @@ async fn preflight_refuses_missing_switch_grant() {
             ..cfg.clone()
         };
         let message = preflight(&limited).await.unwrap_err().to_string();
-        assert!(
-            message.contains("GRANT EXECUTE ON FUNCTION pg_switch_wal() TO limited;"),
-            "{message}"
+        assert_eq!(
+            message,
+            format!(
+                "The role limited cannot force a WAL switch. Run in database {}: GRANT EXECUTE ON FUNCTION pg_switch_wal() TO limited;",
+                cfg.database
+            )
         );
 
         execute(&cfg, "GRANT EXECUTE ON FUNCTION pg_switch_wal() TO limited").await;
@@ -140,8 +144,14 @@ async fn waldump_finds_last_commit_in_real_wal() {
             .batch_execute("CREATE TABLE marks (id int); INSERT INTO marks VALUES (1)")
             .await
             .unwrap();
-        client.batch_execute("CREATE TABLE marks_ddl (id int)").await.unwrap();
-        let noted_at = Utc::now();
+        client.batch_execute("BEGIN; CREATE TABLE marks_ddl (id int)").await.unwrap();
+        let noted_at: DateTime<Utc> = client
+            .query_one("SELECT now()", &[])
+            .await
+            .unwrap()
+            .get::<_, SystemTime>(0)
+            .into();
+        client.batch_execute("COMMIT").await.unwrap();
         switch_lsn(&client).await;
         client.batch_execute("INSERT INTO marks VALUES (2)").await.unwrap();
         let end_lsn = crate::domain::postgres::cluster::pitr::position::parse_lsn(

@@ -37,6 +37,32 @@ pub fn proposed_slot_limit_gb(total_bytes: u64) -> u64 {
     total_bytes.div_ceil(4 * GIB).max(MIN_SLOT_LIMIT_GB)
 }
 
+pub fn quote_identifier(name: &str) -> String {
+    let bare = name
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first == '_')
+        && name.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+        });
+    match bare {
+        true => name.to_string(),
+        false => format!("\"{}\"", name.replace('"', "\"\"")),
+    }
+}
+
+pub fn segment_size(setting: i64) -> Result<u64> {
+    u64::try_from(setting)
+        .ok()
+        .filter(|size| size.is_power_of_two())
+        .ok_or_else(|| {
+            RequirementError(format!(
+                "Unsupported wal_segment_size {setting}: it must be a power of two"
+            ))
+            .into()
+        })
+}
+
 fn conninfo_value(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
@@ -119,18 +145,14 @@ pub async fn preflight(cfg: &DatabaseConfig) -> Result<StreamFacts> {
     }
     if !row.try_get::<_, bool>(1)? {
         return Err(RequirementError(format!(
-            "The role {user} cannot force a WAL switch. Run: GRANT EXECUTE ON FUNCTION pg_switch_wal() TO {user};",
-            user = cfg.username
+            "The role {} cannot force a WAL switch. Run in database {}: GRANT EXECUTE ON FUNCTION pg_switch_wal() TO {};",
+            cfg.username,
+            cfg.database,
+            quote_identifier(&cfg.username)
         ))
         .into());
     }
-    let segment_size: i64 = row.try_get(2)?;
-    if segment_size <= 0 || (segment_size & (segment_size - 1)) != 0 {
-        return Err(RequirementError(format!(
-            "Unsupported wal_segment_size {segment_size}: it must be a power of two"
-        ))
-        .into());
-    }
+    let segment_size = segment_size(row.try_get(2)?)?;
 
     check_waldump(&select_pg_path(&physical.major.to_string()), physical.major).await?;
 
@@ -139,6 +161,6 @@ pub async fn preflight(cfg: &DatabaseConfig) -> Result<StreamFacts> {
         major: physical.major,
         system_identifier,
         timeline,
-        segment_size: segment_size as u64,
+        segment_size,
     })
 }
