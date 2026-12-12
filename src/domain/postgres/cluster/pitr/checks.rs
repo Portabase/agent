@@ -3,6 +3,7 @@ use crate::domain::postgres::connection::{connect, select_pg_path};
 use crate::domain::postgres::tls::libpq_env;
 use crate::services::config::DatabaseConfig;
 use anyhow::{Context, Result, anyhow, bail};
+use std::path::Path;
 use thiserror::Error;
 use tokio::process::Command;
 
@@ -11,7 +12,7 @@ const MIN_SLOT_LIMIT_GB: u64 = 10;
 
 #[derive(Debug, Error)]
 #[error("{0}")]
-pub struct RequirementError(String);
+pub struct RequirementError(pub String);
 
 fn requirement_unless_unreachable(error: anyhow::Error) -> anyhow::Error {
     let unreachable = error.chain().any(|cause| {
@@ -75,6 +76,23 @@ async fn identify_system(cfg: &DatabaseConfig, major: u32) -> Result<(u64, u32)>
     Ok((system_identifier, timeline))
 }
 
+pub async fn check_waldump(bin_dir: &Path, major: u32) -> Result<()> {
+    let waldump = bin_dir.join("pg_waldump");
+    let failure = match Command::new(&waldump).arg("--version").output().await {
+        Ok(output) if output.status.success() => return Ok(()),
+        Ok(output) => match String::from_utf8_lossy(&output.stderr).trim() {
+            "" => output.status.to_string(),
+            stderr => stderr.to_string(),
+        },
+        Err(error) => error.to_string(),
+    };
+    Err(RequirementError(format!(
+        "pg_waldump {major} is missing ({path}); install the PostgreSQL {major} server tools or use the Docker image: {failure}",
+        path = waldump.display()
+    ))
+    .into())
+}
+
 pub async fn preflight(cfg: &DatabaseConfig) -> Result<StreamFacts> {
     let physical = physical_checks::preflight(cfg)
         .await
@@ -114,15 +132,7 @@ pub async fn preflight(cfg: &DatabaseConfig) -> Result<StreamFacts> {
         .into());
     }
 
-    let waldump = select_pg_path(&physical.major.to_string()).join("pg_waldump");
-    if !waldump.is_file() {
-        return Err(RequirementError(format!(
-            "pg_waldump {major} is missing ({path}); install the PostgreSQL {major} server tools or use the Docker image",
-            major = physical.major,
-            path = waldump.display()
-        ))
-        .into());
-    }
+    check_waldump(&select_pg_path(&physical.major.to_string()), physical.major).await?;
 
     let (system_identifier, timeline) = identify_system(cfg, physical.major).await?;
     Ok(StreamFacts {
