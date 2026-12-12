@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 pub fn settings(target_at: Option<DateTime<Utc>>) -> String {
     let mut settings = String::from(
-        "restore_command = 'false'\narchive_mode = 'off'\nrecovery_target_action = 'promote'\nrecovery_target_timeline = 'latest'\n",
+        "restore_command = 'exit 1'\narchive_mode = 'off'\nrecovery_target_action = 'promote'\nrecovery_target_timeline = 'latest'\n",
     );
     if let Some(target) = target_at {
         settings.push_str(&format!(
@@ -49,11 +49,18 @@ pub fn apply(
             )
         })?;
     }
+    let auto_conf = data_dir.join("postgresql.auto.conf");
+    let unterminated = fs::read(&auto_conf)
+        .is_ok_and(|content| content.last().is_some_and(|last| *last != b'\n'));
+    let mut appended = settings(target_at);
+    if unterminated {
+        appended.insert(0, '\n');
+    }
     OpenOptions::new()
         .create(true)
         .append(true)
-        .open(data_dir.join("postgresql.auto.conf"))?
-        .write_all(settings(target_at).as_bytes())?;
+        .open(&auto_conf)?
+        .write_all(appended.as_bytes())?;
     File::create(data_dir.join("recovery.signal"))?;
     Ok(())
 }
