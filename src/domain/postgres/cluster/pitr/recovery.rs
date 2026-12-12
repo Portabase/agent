@@ -1,3 +1,5 @@
+use super::spool::Segment;
+use super::waldump::last_commit;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use std::fs::{self, File, OpenOptions};
@@ -15,6 +17,18 @@ pub fn settings(target_at: Option<DateTime<Utc>>) -> String {
         ));
     }
     settings
+}
+
+pub async fn replay_target(
+    bin_dir: &Path,
+    segments: &[Segment],
+    target_at: Option<DateTime<Utc>>,
+) -> Result<Option<DateTime<Utc>>> {
+    let Some(target) = target_at else {
+        return Ok(None);
+    };
+    let last_archived_commit = last_commit(bin_dir, segments).await?;
+    Ok((!last_archived_commit.is_some_and(|commit| commit <= target)).then_some(target))
 }
 
 pub fn apply(

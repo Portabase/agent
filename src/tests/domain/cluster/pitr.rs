@@ -230,8 +230,8 @@ rmgr: Transaction len (rec/tot):     34/    34, tx:        742, lsn: 0/03000098,
         use super::super::{SECRET, encrypted_bytes, master_key};
         use crate::domain::postgres::cluster::physical::restore::RestoredCluster;
         use crate::domain::postgres::cluster::pitr::position::segment_file_name;
-        use crate::domain::postgres::cluster::pitr::recovery::{apply, settings};
-        use crate::domain::postgres::cluster::pitr::spool::complete_segments;
+        use crate::domain::postgres::cluster::pitr::recovery::{apply, replay_target, settings};
+        use crate::domain::postgres::cluster::pitr::spool::{Segment, complete_segments};
         use crate::services::api::models::agent::log_stream::RestoreLogs;
         use crate::services::backup::logger::JobLogger;
         use crate::services::log_stream::ship::write_bundle;
@@ -323,6 +323,43 @@ rmgr: Transaction len (rec/tot):     34/    34, tx:        742, lsn: 0/03000098,
                 std::fs::read_to_string(data_dir.path().join("postgresql.auto.conf")).unwrap(),
                 format!("{PREVIOUS_AUTO_CONF}{}", settings(Some(target())))
             );
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn replay_target_is_dropped_only_after_a_known_last_commit() {
+            use std::os::unix::fs::PermissionsExt;
+            let segment_dir = TempDir::new().unwrap();
+            let segment_path = segment_dir.path().join(fake_segment_name(1));
+            std::fs::write(&segment_path, "0000000000000001").unwrap();
+            let segments = [Segment {
+                name: fake_segment_name(1),
+                path: segment_path,
+                timeline: 1,
+                start: FAKE_SEGMENT_SIZE,
+                size_bytes: FAKE_SEGMENT_SIZE,
+            }];
+            let commit_line = |time: &str| {
+                format!("echo 'rmgr: Transaction len (rec/tot): 34/34, tx: 740, lsn: 0/03000028, prev 0/03000000, desc: COMMIT 2026-12-11 {time} UTC'")
+            };
+            for (script, target_at, expected) in [
+                ("exit 1".to_string(), Some(target()), Some(target())),
+                (String::new(), Some(target()), Some(target())),
+                (commit_line("09:59:59.000000"), Some(target()), None),
+                (commit_line("10:00:00.123456"), Some(target()), None),
+                (commit_line("10:00:01.000000"), Some(target()), Some(target())),
+                (commit_line("09:59:59.000000"), None, None),
+            ] {
+                let bin_dir = TempDir::new().unwrap();
+                let waldump = bin_dir.path().join("pg_waldump");
+                std::fs::write(&waldump, format!("#!/bin/sh\n{script}\n")).unwrap();
+                std::fs::set_permissions(&waldump, std::fs::Permissions::from_mode(0o755)).unwrap();
+                assert_eq!(
+                    replay_target(bin_dir.path(), &segments, target_at).await.unwrap(),
+                    expected,
+                    "{script}"
+                );
+            }
         }
 
         struct Pages(Vec<Value>);
@@ -1067,6 +1104,18 @@ mod containers {
                         "PostgreSQL replays WAL to {replayed_to} on first start, then opens read-write."
                     )
                 );
+                let clamp_lines: Vec<&String> = messages
+                    .iter()
+                    .filter(|message| message.starts_with("No transaction in the archived WAL"))
+                    .collect();
+                let expected_clamp_line = format!(
+                    "No transaction in the archived WAL ends after {after_last_commit}; replaying to the end restores the same data."
+                );
+                if target_at == Some(after_last_commit) {
+                    assert_eq!(clamp_lines, [&expected_clamp_line]);
+                } else {
+                    assert!(clamp_lines.is_empty(), "{clamp_lines:#?}");
+                }
                 assert_eq!(
                     restored_phases(&restored, &cfg).await,
                     phases,

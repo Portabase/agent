@@ -7,7 +7,6 @@ use crate::domain::postgres::cluster::physical::restore::{
 use crate::domain::postgres::cluster::pitr::position::segment_file_name;
 use crate::domain::postgres::cluster::pitr::recovery;
 use crate::domain::postgres::cluster::pitr::spool::{Segment, complete_segments, contiguous_run};
-use crate::domain::postgres::cluster::pitr::waldump::last_commit;
 use crate::domain::postgres::connection::select_pg_path;
 use crate::services::api::models::agent::log_stream::{RestoreLogFile, RestoreLogs};
 use crate::services::api::models::agent::status::RestoreFile;
@@ -168,19 +167,21 @@ impl RestoreService {
         }
 
         let segments = archived_segments(&segments_dir)?;
-        let mut target_at = logs.target_at;
-        if let Some(target) = target_at
-            && last_commit(&select_pg_path(&restored.major.to_string()), &segments)
-                .await?
-                .is_none_or(|commit| commit <= target)
+        let target_at = recovery::replay_target(
+            &select_pg_path(&restored.major.to_string()),
+            &segments,
+            logs.target_at,
+        )
+        .await?;
+        if let Some(target) = logs.target_at
+            && target_at.is_none()
         {
             logger.log(
-                "info",
+                "warn",
                 format!(
                     "No transaction in the archived WAL ends after {target}; replaying to the end restores the same data."
                 ),
             );
-            target_at = None;
         }
         let paths: Vec<PathBuf> = segments.into_iter().map(|segment| segment.path).collect();
         recovery::apply(&restored.data_dir, &paths, target_at)?;
