@@ -45,9 +45,15 @@ pub(crate) fn spool_dir(generated_id: &str) -> PathBuf {
 }
 
 struct StreamTask {
+    cfg: DatabaseConfig,
     storage_ids: BTreeSet<String>,
     encrypt: bool,
     cancel: CancellationToken,
+    handle: JoinHandle<()>,
+    report: Arc<Mutex<LogStreamReport>>,
+}
+
+struct DropJob {
     handle: JoinHandle<()>,
     report: Arc<Mutex<LogStreamReport>>,
 }
@@ -57,7 +63,7 @@ pub struct LogStreamService {
     tasks: HashMap<String, StreamTask>,
     stopped: HashMap<String, LogStreamReport>,
     finishing: HashMap<String, JoinHandle<()>>,
-    dropped: HashSet<String>,
+    drops: HashMap<String, DropJob>,
 }
 
 impl LogStreamService {
@@ -67,7 +73,7 @@ impl LogStreamService {
             tasks: HashMap::new(),
             stopped: HashMap::new(),
             finishing: HashMap::new(),
-            dropped: HashSet::new(),
+            drops: HashMap::new(),
         }
     }
 
@@ -97,6 +103,7 @@ impl LogStreamService {
             .tasks
             .keys()
             .chain(self.stopped.keys())
+            .chain(self.drops.keys())
             .filter(|generated_id| !present.contains(generated_id.as_str()))
             .cloned()
             .collect();
@@ -114,6 +121,11 @@ impl LogStreamService {
                     .iter()
                     .map(|(generated_id, report)| (generated_id.clone(), report.clone())),
             )
+            .chain(
+                self.drops
+                    .iter()
+                    .map(|(generated_id, job)| (generated_id.clone(), snapshot(&job.report))),
+            )
             .collect()
     }
 
@@ -124,6 +136,7 @@ impl LogStreamService {
             .map(|storage| storage.id.clone())
             .collect();
         if let Some(task) = self.tasks.get(&cfg.generated_id)
+            && task.cfg == *cfg
             && task.storage_ids == storage_ids
             && task.encrypt == status.encrypt
             && !task.handle.is_finished()
@@ -131,7 +144,6 @@ impl LogStreamService {
             return;
         }
         self.stop(&cfg.generated_id, false);
-        self.dropped.remove(&cfg.generated_id);
         let previous = self.finishing.remove(&cfg.generated_id);
 
         info!("Starting the log stream of {}", cfg.generated_id);
@@ -170,6 +182,7 @@ impl LogStreamService {
         self.tasks.insert(
             cfg.generated_id.clone(),
             StreamTask {
+                cfg: cfg.clone(),
                 storage_ids,
                 encrypt: status.encrypt,
                 cancel,
@@ -179,13 +192,19 @@ impl LogStreamService {
         );
     }
 
+    fn cancel_task(&mut self, generated_id: &str) -> Option<LogStreamReport> {
+        let task = self.tasks.remove(generated_id)?;
+        info!("Stopping the log stream of {generated_id}");
+        task.cancel.cancel();
+        self.finishing.insert(generated_id.to_string(), task.handle);
+        Some(snapshot(&task.report))
+    }
+
     fn stop(&mut self, generated_id: &str, keep_report: bool) {
-        let last_report = self.tasks.remove(generated_id).map(|task| {
-            info!("Stopping the log stream of {generated_id}");
-            task.cancel.cancel();
-            self.finishing.insert(generated_id.to_string(), task.handle);
-            snapshot(&task.report)
-        });
+        let last_report = self.cancel_task(generated_id);
+        if let Some(job) = self.drops.remove(generated_id) {
+            self.finishing.insert(generated_id.to_string(), job.handle);
+        }
         if !keep_report {
             self.stopped.remove(generated_id);
             return;
@@ -209,22 +228,57 @@ impl LogStreamService {
     }
 
     fn drop_stream(&mut self, generated_id: &str, cfg: Option<DatabaseConfig>) {
-        self.stop(generated_id, false);
-        if !self.dropped.insert(generated_id.to_string()) {
+        if let Some(job) = self.drops.get(generated_id)
+            && (!job.handle.is_finished() || snapshot(&job.report).state == LogStreamState::Stopped)
+        {
             return;
         }
+        let last_error = self
+            .drops
+            .remove(generated_id)
+            .and_then(|job| snapshot(&job.report).error);
+        let last_report = self
+            .cancel_task(generated_id)
+            .or_else(|| self.stopped.remove(generated_id));
+        self.stopped.remove(generated_id);
         let previous = self.finishing.remove(generated_id);
-        let owned_id = generated_id.to_string();
-        let handle = tokio::spawn(async move {
-            if let Some(previous) = previous {
-                let _ = previous.await;
-            }
-            match drop_slots_and_spool(cfg.as_ref(), &owned_id).await {
-                Ok(()) => info!("Dropped the log stream of {owned_id}"),
-                Err(error) => warn!("Cannot drop the log stream of {owned_id}: {error:#}"),
+        let report = Arc::new(Mutex::new(LogStreamReport {
+            state: LogStreamState::Stalled,
+            position: last_report
+                .as_ref()
+                .and_then(|report| report.position.clone()),
+            lineage: last_report.and_then(|report| report.lineage),
+            error: last_error,
+            gap: None,
+        }));
+        let handle = tokio::spawn({
+            let generated_id = generated_id.to_string();
+            let report = report.clone();
+            async move {
+                if let Some(previous) = previous {
+                    let _ = previous.await;
+                }
+                let dropped = drop_slots_and_spool(cfg.as_ref(), &generated_id).await;
+                let mut report = match report.lock() {
+                    Ok(report) => report,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                match dropped {
+                    Ok(()) => {
+                        info!("Dropped the log stream of {generated_id}");
+                        report.state = LogStreamState::Stopped;
+                        report.error = None;
+                    }
+                    Err(error) => {
+                        let message = format!("Cannot drop the replication slots: {error:#}");
+                        warn!("Log stream {generated_id}: {message}");
+                        report.error = Some(message);
+                    }
+                }
             }
         });
-        self.finishing.insert(generated_id.to_string(), handle);
+        self.drops
+            .insert(generated_id.to_string(), DropJob { handle, report });
     }
 }
 

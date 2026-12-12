@@ -20,7 +20,7 @@ use crate::utils::common::BackupMethod;
 use crate::utils::edge_key::EncryptionKey;
 use crate::utils::retry::{RetryPolicy, retry};
 use anyhow::{Result, anyhow, bail};
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use serde_json::json;
 use std::fs::{self, File};
@@ -37,6 +37,7 @@ const ZSTD_LEVEL: i32 = 3;
 #[derive(Debug)]
 pub enum ShipOutcome {
     Nothing,
+    Waiting,
     Accepted { end: u64 },
     Rejected(Option<LogCursor>),
 }
@@ -53,6 +54,7 @@ pub async fn once(
     spool: &Path,
     cursor: &mut Option<CursorFacts>,
     gap: &mut bool,
+    covered_until: &mut Option<DateTime<Utc>>,
     storages: &[DatabaseStorage],
     encrypt: bool,
 ) -> Result<ShipOutcome> {
@@ -64,7 +66,16 @@ pub async fn once(
     };
     let bin_dir = select_pg_path(&facts.major.to_string());
 
-    let pending = contiguous_run(&complete_segments(spool, segment_size)?, from, segment_size);
+    let spooled = complete_segments(spool, segment_size)?;
+    if let Some(position) = from {
+        for archived in spooled
+            .iter()
+            .filter(|segment| segment.start + segment_size <= position)
+        {
+            tokio::fs::remove_file(&archived.path).await?;
+        }
+    }
+    let pending = contiguous_run(&spooled, from, segment_size);
     if pending.is_empty() && !partial_holds_commit(&bin_dir, spool, segment_size).await? {
         return Ok(ShipOutcome::Nothing);
     }
@@ -96,10 +107,11 @@ pub async fn once(
             last.name
         );
     }
-    let covered_until = match last_commit_at {
+    let covered = match (last_commit_at, *covered_until) {
         _ if end >= target => switched_at,
-        Some(commit) => commit,
-        None => return Ok(ShipOutcome::Nothing),
+        (Some(commit), _) => commit,
+        (None, Some(previous)) => previous,
+        (None, None) => return Ok(ShipOutcome::Waiting),
     };
 
     let lineage = lineage(facts.system_identifier, facts.timeline);
@@ -109,7 +121,7 @@ pub async fn once(
         lineage: lineage.clone(),
         start_position: start.to_string(),
         end_position: end.to_string(),
-        covered_until,
+        covered_until: covered,
         last_commit_at,
         gap: *gap,
         meta: json!({
@@ -138,6 +150,7 @@ pub async fn once(
         lineage,
     });
     *gap = false;
+    *covered_until = Some(covered);
     slots::advance(&client, &durable_slot(&cfg.generated_id), end).await?;
     for segment in &run {
         tokio::fs::remove_file(&segment.path).await?;

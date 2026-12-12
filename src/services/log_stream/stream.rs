@@ -1,7 +1,7 @@
 use super::ship::{self, ShipOutcome};
 use super::{ShipLimits, spool_dir};
 use crate::core::context::Context;
-use crate::domain::postgres::cluster::pitr::checks::{StreamFacts, preflight};
+use crate::domain::postgres::cluster::pitr::checks::{RequirementError, StreamFacts, preflight};
 use crate::domain::postgres::cluster::pitr::position::lineage;
 use crate::domain::postgres::cluster::pitr::reconcile::decide;
 use crate::domain::postgres::cluster::pitr::spool::{complete_segments, total_bytes};
@@ -16,6 +16,7 @@ use crate::services::api::models::agent::log_stream::{
 use crate::services::api::models::agent::status::DatabaseStorage;
 use crate::services::config::{DatabaseConfig, log_ship_seconds};
 use anyhow::{Context as _, Result, anyhow};
+use chrono::{DateTime, Utc};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Stdio;
@@ -24,6 +25,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep};
+use tokio_postgres::Client;
+use tokio_postgres::error::SqlState;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -31,10 +34,13 @@ const MIN_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const POLL: Duration = Duration::from_millis(250);
 const UNACKNOWLEDGED_INTERVALS: u32 = 3;
+const WORK_SLOT_ATTEMPTS: u32 = 10;
+const WORK_SLOT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 struct StreamState {
     cursor: Option<CursorFacts>,
     gap: bool,
+    covered_until: Option<DateTime<Utc>>,
     healthy_at: Instant,
 }
 
@@ -65,7 +71,7 @@ impl Receiver {
                 "-U",
                 &cfg.username,
             ])
-            .args(["-w", "-v"])
+            .args(["-w", "-n", "-v"])
             .env("PGPASSWORD", &cfg.password)
             .envs(libpq_env(cfg))
             .stdin(Stdio::null())
@@ -114,6 +120,19 @@ fn cursor_facts(cursor: LogCursor) -> Option<CursorFacts> {
     })
 }
 
+fn slot_in_use(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<tokio_postgres::Error>()
+            .and_then(tokio_postgres::Error::code)
+            == Some(&SqlState::OBJECT_IN_USE)
+    })
+}
+
+fn needs_the_user(error: &anyhow::Error) -> bool {
+    error.is::<RequirementError>() || slot_in_use(error)
+}
+
 fn update(report: &Mutex<LogStreamReport>, change: impl FnOnce(&mut LogStreamReport)) {
     if let Ok(mut report) = report.lock() {
         change(&mut report);
@@ -148,6 +167,7 @@ pub async fn run(
 ) {
     let interval = Duration::from_secs(log_ship_seconds(&cfg));
     let mut stream = StreamState {
+        covered_until: cursor.as_ref().and_then(|cursor| cursor.covered_until),
         cursor: cursor.and_then(cursor_facts),
         gap: false,
         healthy_at: Instant::now(),
@@ -166,15 +186,15 @@ pub async fn run(
                     "Log stream {}: the dashboard holds another cursor, restarting",
                     cfg.generated_id
                 );
+                stream.covered_until = cursor.as_ref().and_then(|cursor| cursor.covered_until);
                 stream.cursor = cursor.and_then(cursor_facts);
                 stream.gap = false;
             }
-            Interruption::Setup(error) => record_failure(
-                &report,
-                &cfg.generated_id,
-                error,
-                Some(LogStreamState::Broken),
-            ),
+            Interruption::Setup(error) => {
+                let state =
+                    (needs_the_user(&error) || unacknowledged).then_some(LogStreamState::Broken);
+                record_failure(&report, &cfg.generated_id, error, state)
+            }
             Interruption::Receiver(error) => record_failure(
                 &report,
                 &cfg.generated_id,
@@ -215,11 +235,10 @@ async fn cycle(
         Err(error) => return Interruption::Setup(error),
     };
     let mut receiver = Some(receiver);
-    let mut hold_pause = false;
     let mut last_ship = Instant::now();
     loop {
         sleep(POLL).await;
-        let complete = match supervise(&mut receiver, cfg, &facts, &spool, limits, !hold_pause) {
+        let complete = match supervise(&mut receiver, cfg, &facts, &spool, limits) {
             Ok(complete) => complete,
             Err(error) => return Interruption::Receiver(error),
         };
@@ -235,6 +254,7 @@ async fn cycle(
                 &spool,
                 &mut stream.cursor,
                 &mut stream.gap,
+                &mut stream.covered_until,
                 storages,
                 encrypt,
             );
@@ -244,7 +264,7 @@ async fn cycle(
                 tokio::select! {
                     outcome = &mut shipping => break outcome,
                     _ = sleep(POLL), if receiver_error.is_none() => {
-                        receiver_error = supervise(&mut receiver, cfg, &facts, &spool, limits, !hold_pause).err();
+                        receiver_error = supervise(&mut receiver, cfg, &facts, &spool, limits).err();
                     }
                 }
             };
@@ -254,9 +274,19 @@ async fn cycle(
             return Interruption::Receiver(error);
         }
         match outcome {
-            Ok(ShipOutcome::Nothing) => hold_pause = hold_pause || receiver.is_none(),
+            Ok(ShipOutcome::Nothing) => {}
+            Ok(ShipOutcome::Waiting) => {
+                if stream.healthy_at.elapsed() > interval * UNACKNOWLEDGED_INTERVALS {
+                    update(report, |report| {
+                        report.state = LogStreamState::Stalled;
+                        report.error = Some(
+                            "The next archive holds no commit and its switched segment has not arrived yet; waiting to date it".to_string(),
+                        );
+                    });
+                }
+                continue;
+            }
             Ok(ShipOutcome::Accepted { end }) => {
-                hold_pause = false;
                 update(report, |report| {
                     report.position = Some(end.to_string());
                     report.gap = None;
@@ -329,9 +359,10 @@ async fn prepare(
             slots::create_durable(&client, &durable).await?;
             stream.cursor = None;
             stream.gap = false;
+            stream.covered_until = None;
         }
     }
-    slots::recopy_work(&client, &durable, &work_slot(&cfg.generated_id)).await?;
+    copy_work_slot(&client, &durable, &work_slot(&cfg.generated_id)).await?;
     empty_spool(spool).await?;
     let receiver = Receiver::start(cfg, &facts, spool)?;
     update(report, |report| {
@@ -345,6 +376,19 @@ async fn prepare(
         }
     });
     Ok((facts, receiver))
+}
+
+async fn copy_work_slot(client: &Client, durable: &str, work: &str) -> Result<()> {
+    let mut attempt = 1;
+    loop {
+        match slots::recopy_work(client, durable, work).await {
+            Err(error) if slot_in_use(&error) && attempt < WORK_SLOT_ATTEMPTS => {
+                attempt += 1;
+                sleep(WORK_SLOT_RETRY_DELAY).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 async fn empty_spool(spool: &Path) -> Result<()> {
@@ -365,14 +409,13 @@ fn supervise(
     facts: &StreamFacts,
     spool: &Path,
     limits: ShipLimits,
-    pause_allowed: bool,
 ) -> Result<u64> {
     if let Some(error) = receiver.as_mut().and_then(Receiver::exited) {
         *receiver = None;
         return Err(error);
     }
     let complete = total_bytes(&complete_segments(spool, facts.segment_size)?);
-    let over_limit = pause_allowed && complete > limits.pause_bytes;
+    let over_limit = complete > limits.pause_bytes;
     if receiver.is_some() && over_limit {
         info!(
             "Log stream {}: pausing pg_receivewal, {complete} bytes of segments wait in the spool",
@@ -381,7 +424,21 @@ fn supervise(
         *receiver = None;
     } else if receiver.is_none() && !over_limit {
         info!("Log stream {}: resuming pg_receivewal", cfg.generated_id);
+        discard_partial_segments(spool)?;
         *receiver = Some(Receiver::start(cfg, facts, spool)?);
     }
     Ok(complete)
+}
+
+fn discard_partial_segments(spool: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(spool)? {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "partial")
+        {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }

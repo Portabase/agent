@@ -410,6 +410,7 @@ mod containers {
         use crate::tests::domain::cluster::start_physical_cluster_at;
         use crate::tests::init_tracing_for_test;
         use crate::utils::edge_key::EdgeKey;
+        use chrono::{DateTime, Utc};
         use serde_json::{Value, json};
         use std::collections::HashMap;
         use std::path::PathBuf;
@@ -428,7 +429,7 @@ mod containers {
 
         #[derive(Default)]
         struct Ledger {
-            cursor: Option<(u64, String)>,
+            cursor: Option<(u64, String, Value)>,
             declares: Vec<Value>,
             accepted: Vec<Value>,
             conflicts: usize,
@@ -440,9 +441,9 @@ mod containers {
             body[field].as_str().unwrap().parse().unwrap()
         }
 
-        fn cursor_json(cursor: &Option<(u64, String)>) -> Value {
-            cursor.as_ref().map_or(Value::Null, |(position, lineage)| {
-                json!({"position": position.to_string(), "lineage": lineage})
+        fn cursor_json(cursor: &Option<(u64, String, Value)>) -> Value {
+            cursor.as_ref().map_or(Value::Null, |(position, lineage, covered_until)| {
+                json!({"position": position.to_string(), "lineage": lineage, "coveredUntil": covered_until})
             })
         }
 
@@ -451,7 +452,7 @@ mod containers {
                 let start = position_of(&body, "startPosition");
                 let acceptable = match &self.cursor {
                     None => true,
-                    Some((cursor, lineage)) => {
+                    Some((cursor, lineage, _)) => {
                         body["lineage"] != lineage.as_str()
                             || start == *cursor
                             || (start > *cursor && body["gap"] == true)
@@ -482,6 +483,7 @@ mod containers {
                     self.cursor = Some((
                         position_of(&declare, "endPosition"),
                         declare["lineage"].as_str().unwrap().to_string(),
+                        declare["coveredUntil"].clone(),
                     ));
                     self.accepted.push(declare);
                 }
@@ -523,9 +525,12 @@ mod containers {
             }
 
             fn cursor(&self) -> Option<LogCursor> {
-                self.ledger.lock().unwrap().cursor.as_ref().map(|(position, lineage)| LogCursor {
-                    position: position.to_string(),
-                    lineage: lineage.clone(),
+                self.ledger.lock().unwrap().cursor.as_ref().map(|(position, lineage, covered_until)| {
+                    LogCursor {
+                        position: position.to_string(),
+                        lineage: lineage.clone(),
+                        covered_until: serde_json::from_value(covered_until.clone()).unwrap(),
+                    }
                 })
             }
 
@@ -544,6 +549,25 @@ mod containers {
                 self.slot(&work_slot(&self.cfg.generated_id))
                     .await
                     .is_some_and(|slot| slot.active)
+            }
+
+            async fn current_lsn(&self) -> u64 {
+                let client = connection::connect(&self.cfg).await.unwrap();
+                let text: String = client
+                    .query_one("SELECT pg_current_wal_lsn()::text", &[])
+                    .await
+                    .unwrap()
+                    .get(0);
+                crate::domain::postgres::cluster::pitr::position::parse_lsn(&text).unwrap()
+            }
+
+            fn archived_through(&self, lsn: u64) -> bool {
+                self.ledger
+                    .lock()
+                    .unwrap()
+                    .cursor
+                    .as_ref()
+                    .is_some_and(|(position, _, _)| *position >= lsn)
             }
 
             async fn write(&self, rows: u32) {
@@ -638,11 +662,20 @@ mod containers {
             handle: JoinHandle<()>,
             cancel: CancellationToken,
             report: Arc<Mutex<LogStreamReport>>,
+            states: Arc<Mutex<Vec<(LogStreamState, bool)>>>,
         }
 
         impl Running {
             fn report(&self) -> LogStreamReport {
                 self.report.lock().unwrap().clone()
+            }
+
+            fn reached(&self, state: LogStreamState) -> bool {
+                self.states.lock().unwrap().iter().any(|(seen, _)| *seen == state)
+            }
+
+            fn reported_an_error(&self) -> bool {
+                self.states.lock().unwrap().iter().any(|(_, failing)| *failing)
             }
 
             async fn stop(self) {
@@ -675,7 +708,28 @@ mod containers {
                 report.clone(),
                 cancel.clone(),
             ));
-            Running { handle, cancel, report }
+            let states = Arc::new(Mutex::new(Vec::new()));
+            tokio::spawn({
+                let report = report.clone();
+                let states = states.clone();
+                let cancel = cancel.clone();
+                async move {
+                    while !cancel.is_cancelled() {
+                        let state = {
+                            let report = report.lock().unwrap();
+                            (report.state, report.error.is_some())
+                        };
+                        {
+                            let mut seen = states.lock().unwrap();
+                            if seen.last() != Some(&state) {
+                                seen.push(state);
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            });
+            Running { handle, cancel, report, states }
         }
 
         async fn eventually(what: &str, seconds: u64, mut check: impl AsyncFnMut() -> bool) {
@@ -711,7 +765,7 @@ mod containers {
             }
             eventually("two accepted archives", 60, async || source.accepted().len() >= 2).await;
             eventually("the durable slot at the last accepted end", 30, async || {
-                let cursor = source.ledger.lock().unwrap().cursor.clone().map(|(position, _)| position);
+                let cursor = source.ledger.lock().unwrap().cursor.clone().map(|(position, _, _)| position);
                 source.durable_restart().await == cursor
             })
             .await;
@@ -777,12 +831,12 @@ mod containers {
             let accepted_end = switch_lsn(&client).await.div_ceil(SEGMENT_SIZE) * SEGMENT_SIZE;
             source.write(100).await;
             assert!(source.durable_restart().await.unwrap() < accepted_end);
-            source.ledger.lock().unwrap().cursor = Some((accepted_end, lineage.clone()));
+            source.ledger.lock().unwrap().cursor = Some((accepted_end, lineage.clone(), Value::Null));
 
             let running = start(
                 &source,
                 &source.cfg,
-                Some(LogCursor { position: accepted_end.to_string(), lineage }),
+                Some(LogCursor { position: accepted_end.to_string(), lineage, covered_until: None }),
                 ShipLimits::default(),
             );
             eventually("the receiver", 30, async || source.receiving().await).await;
@@ -846,17 +900,12 @@ mod containers {
                 source.write(100).await;
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            let client = connection::connect(&source.cfg).await.unwrap();
-            let written: String = client
-                .query_one("SELECT pg_current_wal_lsn()::text", &[])
-                .await
-                .unwrap()
-                .get(0);
-            let written = crate::domain::postgres::cluster::pitr::position::parse_lsn(&written).unwrap();
+            let written = source.current_lsn().await;
             eventually("the writes after the restart archived", 120, async || {
-                source.ledger.lock().unwrap().cursor.as_ref().is_some_and(|(position, _)| *position >= written)
+                source.archived_through(written)
             })
             .await;
+            let broke = running.reached(LogStreamState::Broken);
             running.stop().await;
 
             let declares = source.declares();
@@ -864,6 +913,7 @@ mod containers {
             assert_contiguous(&accepted);
             assert!(declares.iter().all(|archive| archive["gap"] == false), "{declares:#?}");
             assert_eq!(source.ledger.lock().unwrap().conflicts, 0);
+            assert!(!broke);
         }
 
         #[tokio::test]
@@ -946,14 +996,28 @@ mod containers {
             eventually("the receiver", 30, async || source.receiving().await).await;
             assert!(spool_of(&source.cfg).is_dir());
 
-            service.reconcile(&[status(&source.cfg, "drop")], &configs);
-            eventually("both slots and the spool gone", 30, async || {
-                source.slot(&durable_slot(&source.cfg.generated_id)).await.is_none()
-                    && source.slot(&work_slot(&source.cfg.generated_id)).await.is_none()
-                    && !spool_of(&source.cfg).exists()
+            let generated_id = source.cfg.generated_id.clone();
+            let unreachable = DatabaseConfig { port: free_port(), ..source.cfg.clone() };
+            service.reconcile(
+                &[status(&unreachable, "drop")],
+                &DatabasesConfig { databases: vec![unreachable.clone()] },
+            );
+            eventually("the failed drop reported", 30, async || {
+                service.reports()[&generated_id].error.is_some()
             })
             .await;
-            assert!(!service.reports().contains_key(&source.cfg.generated_id));
+            assert_ne!(service.reports()[&generated_id].state, LogStreamState::Stopped);
+            assert!(source.slot(&durable_slot(&generated_id)).await.is_some());
+
+            service.reconcile(&[status(&source.cfg, "drop")], &configs);
+            eventually("both slots and the spool gone", 30, async || {
+                source.slot(&durable_slot(&generated_id)).await.is_none()
+                    && source.slot(&work_slot(&generated_id)).await.is_none()
+                    && !spool_of(&source.cfg).exists()
+                    && service.reports()[&generated_id].state == LogStreamState::Stopped
+            })
+            .await;
+            assert!(service.reports()[&generated_id].error.is_none());
         }
 
         #[tokio::test]
@@ -976,6 +1040,146 @@ mod containers {
             source.write(100).await;
             eventually("the first stream shipping", 60, async || source.accepted().len() == 1).await;
             assert_eq!(first.reports()[&source.cfg.generated_id].state, LogStreamState::Streaming);
+        }
+
+        const BULK_INSERT: &str =
+            "INSERT INTO marks (payload) SELECT repeat('x', 1000) FROM generate_series(1, 40000)";
+
+        async fn watch_spool(cfg: DatabaseConfig, pause_bytes: u64, done: CancellationToken) -> (bool, bool) {
+            let spool = spool_of(&cfg);
+            let work = work_slot(&cfg.generated_id);
+            let client = connection::connect(&cfg).await.unwrap();
+            let mut paused_above_limit = false;
+            let mut receiving_above_limit_since: Option<Instant> = None;
+            let mut kept_receiving_above_limit = false;
+            while !done.is_cancelled() {
+                let complete = complete_segments(&spool, SEGMENT_SIZE)
+                    .map(|segments| total_bytes(&segments))
+                    .unwrap_or(0);
+                let receiving = slots::state(&client, &work).await.unwrap().is_some_and(|slot| slot.active);
+                if complete > pause_bytes && receiving {
+                    let since = *receiving_above_limit_since.get_or_insert_with(Instant::now);
+                    kept_receiving_above_limit |= since.elapsed() > Duration::from_secs(1);
+                } else {
+                    receiving_above_limit_since = None;
+                    paused_above_limit |= complete > pause_bytes;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            (paused_above_limit, kept_receiving_above_limit)
+        }
+
+        #[tokio::test]
+        async fn long_transaction_keeps_shipping_under_back_pressure() {
+            let source = source().await;
+            let first = start(&source, &source.cfg, None, ShipLimits::default());
+            source.write(100).await;
+            eventually("a first archive", 60, async || source.accepted().len() == 1).await;
+            first.stop().await;
+            let cursor = source.cursor().unwrap();
+            let known_covered = cursor.covered_until.unwrap();
+
+            let transaction = connection::connect(&source.cfg).await.unwrap();
+            transaction.batch_execute("BEGIN").await.unwrap();
+            for _ in 0..5 {
+                transaction.batch_execute(BULK_INSERT).await.unwrap();
+            }
+
+            let mut cfg = source.cfg.clone();
+            cfg.options.insert("log_ship_seconds".to_string(), json!(60));
+            source.ledger.lock().unwrap().declare_delay = Duration::from_secs(1);
+            let limits = ShipLimits { ship_bytes: 32 * MIB, pause_bytes: 64 * MIB };
+            let done = CancellationToken::new();
+            let watcher = tokio::spawn(watch_spool(cfg.clone(), limits.pause_bytes, done.clone()));
+            let running = start(&source, &cfg, Some(cursor), limits);
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while source.accepted().len() < 3 && Instant::now() < deadline {
+                transaction
+                    .batch_execute(
+                        "INSERT INTO marks (payload) SELECT repeat('x', 1000) FROM generate_series(1, 10000)",
+                    )
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let during = source.accepted();
+            transaction.batch_execute("COMMIT").await.unwrap();
+            done.cancel();
+            let (paused_above_limit, kept_receiving_above_limit) = watcher.await.unwrap();
+            let stalled = running.reached(LogStreamState::Stalled);
+            let failed = running.reported_an_error();
+            running.stop().await;
+
+            assert!(during.len() >= 3, "{during:#?}");
+            assert_contiguous(&during);
+            assert!(during[1..].iter().all(|archive| archive["lastCommitAt"].is_null()), "{during:#?}");
+            assert_eq!(
+                serde_json::from_value::<DateTime<Utc>>(during[1]["coveredUntil"].clone()).unwrap(),
+                known_covered
+            );
+            assert!(paused_above_limit);
+            assert!(!kept_receiving_above_limit);
+            assert!(!stalled);
+            assert!(!failed);
+        }
+
+        #[tokio::test]
+        async fn receiver_exit_restarts_the_cycle() {
+            let source = source().await;
+            let running = start(&source, &source.cfg, None, ShipLimits::default());
+            source.write(100).await;
+            eventually("a first archive", 60, async || source.accepted().len() == 1).await;
+
+            let work = work_slot(&source.cfg.generated_id);
+            let client = connection::connect(&source.cfg).await.unwrap();
+            client
+                .execute(
+                    "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = $1 AND active",
+                    &[&work],
+                )
+                .await
+                .unwrap();
+            eventually("the walsender gone", 30, async || !source.receiving().await).await;
+            slots::drop_if_exists(&client, &work).await.unwrap();
+            eventually("the work slot copied again", 60, async || source.receiving().await).await;
+
+            source.write(100).await;
+            let written = source.current_lsn().await;
+            eventually("the writes archived", 90, async || source.archived_through(written)).await;
+            let broke = running.reached(LogStreamState::Broken);
+            running.stop().await;
+
+            let declares = source.declares();
+            assert_contiguous(&source.accepted());
+            assert!(declares.iter().all(|archive| archive["gap"] == false), "{declares:#?}");
+            assert_eq!(source.ledger.lock().unwrap().conflicts, 0);
+            assert!(!broke);
+        }
+
+        #[tokio::test]
+        async fn config_change_restarts_the_stream() {
+            let source = source().await;
+            let generated_id = source.cfg.generated_id.clone();
+            let configs = DatabasesConfig { databases: vec![source.cfg.clone()] };
+            let mut service = LogStreamService::new(source.ctx.clone());
+            service.reconcile(&[status(&source.cfg, "stream")], &configs);
+            eventually("the receiver", 30, async || source.receiving().await).await;
+            service.reconcile(&[status(&source.cfg, "stream")], &configs);
+            assert_eq!(service.reports()[&generated_id].state, LogStreamState::Streaming);
+
+            let rotated = DatabaseConfig { password: "rotated".to_string(), ..source.cfg.clone() };
+            service.reconcile(
+                &[status(&rotated, "stream")],
+                &DatabasesConfig { databases: vec![rotated.clone()] },
+            );
+            eventually("the stream restarted with the new password", 30, async || {
+                service.reports()[&generated_id]
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("password authentication failed"))
+            })
+            .await;
+            assert_ne!(service.reports()[&generated_id].state, LogStreamState::Broken);
         }
     }
 }

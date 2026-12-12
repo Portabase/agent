@@ -16,6 +16,8 @@ pub enum LogStreamAction {
 pub struct LogCursor {
     pub position: String,
     pub lineage: String,
+    #[serde(default, rename = "coveredUntil")]
+    pub covered_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

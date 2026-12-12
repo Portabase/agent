@@ -586,7 +586,15 @@ fn log_stream_info_deserializes() {
     .unwrap();
     let info = status.data.log_stream.unwrap();
     assert_eq!(info.action, LogStreamAction::Stream);
-    assert_eq!(info.cursor.unwrap().position, "18446744073709551615");
+    let cursor = info.cursor.unwrap();
+    assert_eq!(cursor.position, "18446744073709551615");
+    assert!(cursor.covered_until.is_none());
+
+    let covered: crate::services::api::models::agent::log_stream::LogCursor = serde_json::from_value(json!({
+        "position": "100", "lineage": "7301:1", "coveredUntil": "2026-12-11T10:00:00.123456Z"
+    }))
+    .unwrap();
+    assert_eq!(covered.covered_until.unwrap().to_rfc3339(), "2026-12-11T10:00:00.123456+00:00");
     let logs = status.data.restore.logs.unwrap();
     assert_eq!((logs.count, logs.encryption_required), (3, false));
     assert!(logs.target_at.is_some());

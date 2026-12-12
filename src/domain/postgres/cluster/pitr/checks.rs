@@ -3,10 +3,26 @@ use crate::domain::postgres::connection::{connect, select_pg_path};
 use crate::domain::postgres::tls::libpq_env;
 use crate::services::config::DatabaseConfig;
 use anyhow::{Context, Result, anyhow, bail};
+use thiserror::Error;
 use tokio::process::Command;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIN_SLOT_LIMIT_GB: u64 = 10;
+
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct RequirementError(String);
+
+fn requirement_unless_unreachable(error: anyhow::Error) -> anyhow::Error {
+    let unreachable = error.chain().any(|cause| {
+        cause.is::<tokio_postgres::Error>() || cause.is::<std::io::Error>()
+    });
+    if unreachable {
+        error
+    } else {
+        RequirementError(format!("{error:#}")).into()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamFacts {
@@ -60,7 +76,9 @@ async fn identify_system(cfg: &DatabaseConfig, major: u32) -> Result<(u64, u32)>
 }
 
 pub async fn preflight(cfg: &DatabaseConfig) -> Result<StreamFacts> {
-    let physical = physical_checks::preflight(cfg).await?;
+    let physical = physical_checks::preflight(cfg)
+        .await
+        .map_err(requirement_unless_unreachable)?;
     let client = connect(cfg).await?;
     let row = client
         .query_one(
@@ -75,29 +93,35 @@ pub async fn preflight(cfg: &DatabaseConfig) -> Result<StreamFacts> {
 
     if row.try_get::<_, bool>(0)? {
         let total_bytes: i64 = row.try_get(3)?;
-        bail!(
+        return Err(RequirementError(format!(
             "max_slot_wal_keep_size is -1 (unlimited): a stopped agent could let the replication slot fill the server's disk. Run: ALTER SYSTEM SET max_slot_wal_keep_size = '{}GB'; SELECT pg_reload_conf();",
             proposed_slot_limit_gb(total_bytes.max(0) as u64)
-        );
+        ))
+        .into());
     }
     if !row.try_get::<_, bool>(1)? {
-        bail!(
+        return Err(RequirementError(format!(
             "The role {user} cannot force a WAL switch. Run: GRANT EXECUTE ON FUNCTION pg_switch_wal() TO {user};",
             user = cfg.username
-        );
+        ))
+        .into());
     }
     let segment_size: i64 = row.try_get(2)?;
     if segment_size <= 0 || (segment_size & (segment_size - 1)) != 0 {
-        bail!("Unsupported wal_segment_size {segment_size}: it must be a power of two");
+        return Err(RequirementError(format!(
+            "Unsupported wal_segment_size {segment_size}: it must be a power of two"
+        ))
+        .into());
     }
 
     let waldump = select_pg_path(&physical.major.to_string()).join("pg_waldump");
     if !waldump.is_file() {
-        bail!(
+        return Err(RequirementError(format!(
             "pg_waldump {major} is missing ({path}); install the PostgreSQL {major} server tools or use the Docker image",
             major = physical.major,
             path = waldump.display()
-        );
+        ))
+        .into());
     }
 
     let (system_identifier, timeline) = identify_system(cfg, physical.major).await?;
