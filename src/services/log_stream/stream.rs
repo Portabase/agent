@@ -139,7 +139,7 @@ pub fn rejection_state(current: LogStreamState) -> Option<LogStreamState> {
     (current != LogStreamState::Broken).then_some(LogStreamState::Stalled)
 }
 
-fn record_failure(
+pub fn record_failure(
     report: &Mutex<LogStreamReport>,
     generated_id: &str,
     error: anyhow::Error,
@@ -148,7 +148,9 @@ fn record_failure(
     let message = format!("{error:#}");
     warn!("Log stream {generated_id}: {message}");
     update(report, |report| {
-        report.error = Some(message);
+        if report.state != LogStreamState::Broken {
+            report.error = Some(message);
+        }
         if let Some(state) = state {
             report.state = state;
         }

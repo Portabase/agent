@@ -138,14 +138,22 @@ impl LogStreamService {
             .map(|storage| storage.id.clone())
             .collect();
         if let Some(task) = self.tasks.get(&cfg.generated_id)
-            && task.cfg == *cfg
+            && (DatabaseConfig {
+                name: cfg.name.clone(),
+                ..task.cfg.clone()
+            }) == *cfg
             && task.storage_ids == storage_ids
             && task.encrypt == status.encrypt
             && !task.handle.is_finished()
         {
             return;
         }
+        let previous_report = self
+            .tasks
+            .get(&cfg.generated_id)
+            .map(|task| snapshot(&task.report));
         self.stop(&cfg.generated_id, false);
+        let cursor = later_cursor(cursor, previous_report);
         let previous = self.finishing.remove(&cfg.generated_id);
 
         info!("Starting the log stream of {}", cfg.generated_id);
@@ -198,7 +206,10 @@ impl LogStreamService {
         let task = self.tasks.remove(generated_id)?;
         info!("Stopping the log stream of {generated_id}");
         task.cancel.cancel();
-        self.finishing.insert(generated_id.to_string(), task.handle);
+        self.finishing.insert(
+            generated_id.to_string(),
+            remove_spool_after(Some(task.handle), generated_id),
+        );
         Some(snapshot(&task.report))
     }
 
@@ -237,17 +248,7 @@ impl LogStreamService {
             work_slot(&generated_id)
         );
         let previous = self.finishing.remove(&generated_id);
-        let spool = spool_dir(&generated_id);
-        let cleanup = tokio::spawn(async move {
-            if let Some(previous) = previous {
-                let _ = previous.await;
-            }
-            if let Err(error) = tokio::fs::remove_dir_all(&spool).await
-                && error.kind() != ErrorKind::NotFound
-            {
-                warn!("Cannot remove {}: {error}", spool.display());
-            }
-        });
+        let cleanup = remove_spool_after(previous, &generated_id);
         self.finishing.insert(generated_id, cleanup);
     }
 
@@ -261,10 +262,14 @@ impl LogStreamService {
         let cfg = cfg
             .or_else(|| previous_job.as_ref().and_then(|job| job.cfg.clone()))
             .or_else(|| self.tasks.get(generated_id).map(|task| task.cfg.clone()));
-        let last_error = previous_job.and_then(|job| snapshot(&job.report).error);
+        let previous_report = previous_job.map(|job| snapshot(&job.report));
+        let last_error = previous_report
+            .as_ref()
+            .and_then(|report| report.error.clone());
         let last_report = self
             .cancel_task(generated_id)
-            .or_else(|| self.stopped.remove(generated_id));
+            .or_else(|| self.stopped.remove(generated_id))
+            .or(previous_report);
         self.stopped.remove(generated_id);
         let previous = self.finishing.remove(generated_id);
         let report = Arc::new(Mutex::new(LogStreamReport {
@@ -312,6 +317,39 @@ impl LogStreamService {
             },
         );
     }
+}
+
+fn later_cursor(ping: Option<LogCursor>, previous: Option<LogStreamReport>) -> Option<LogCursor> {
+    let ping = ping?;
+    let accepted = previous
+        .filter(|report| report.lineage.as_deref() == Some(ping.lineage.as_str()))
+        .and_then(|report| report.position?.parse::<u64>().ok())
+        .filter(|position| {
+            ping.position
+                .parse::<u64>()
+                .is_ok_and(|ping_position| *position > ping_position)
+        });
+    Some(match accepted {
+        Some(position) => LogCursor {
+            position: position.to_string(),
+            ..ping
+        },
+        None => ping,
+    })
+}
+
+fn remove_spool_after(previous: Option<JoinHandle<()>>, generated_id: &str) -> JoinHandle<()> {
+    let spool = spool_dir(generated_id);
+    tokio::spawn(async move {
+        if let Some(previous) = previous {
+            let _ = previous.await;
+        }
+        if let Err(error) = tokio::fs::remove_dir_all(&spool).await
+            && error.kind() != ErrorKind::NotFound
+        {
+            warn!("Cannot remove {}: {error}", spool.display());
+        }
+    })
 }
 
 fn snapshot(report: &Mutex<LogStreamReport>) -> LogStreamReport {

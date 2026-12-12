@@ -818,6 +818,24 @@ async fn vanished_source_stops_and_removes_its_spool() {
 }
 
 #[tokio::test]
+async fn stop_action_removes_the_spool() {
+    let source = source().await;
+    let generated_id = source.cfg.generated_id.clone();
+    let configs = DatabasesConfig { databases: vec![source.cfg.clone()] };
+    let mut service = LogStreamService::new(source.ctx.clone());
+    service.reconcile(&[status(&source.cfg, "stream")], &configs);
+    eventually("the receiver", 30, async || source.receiving().await).await;
+    assert!(spool_of(&source.cfg).is_dir());
+
+    service.reconcile(&[status(&source.cfg, "stop")], &configs);
+    assert_eq!(service.reports()[&generated_id].state, LogStreamState::Stopped);
+    eventually("the stream stopped and its spool removed", 30, async || {
+        !source.receiving().await && !spool_of(&source.cfg).exists()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn rejected_archives_report_stalled() {
     let source = source().await;
     source.ledger.lock().unwrap().reject_all = true;

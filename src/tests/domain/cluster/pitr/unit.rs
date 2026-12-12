@@ -331,4 +331,202 @@ fn waldump_reads_commits_in_utc_whatever_the_zone() {
     );
 }
 
+fn unreachable_source() -> crate::services::config::DatabaseConfig {
+    use crate::services::config::{DatabaseConfig, DbType};
+    DatabaseConfig {
+        name: "source".to_string(),
+        database: "postgres".to_string(),
+        db_type: DbType::PostgresqlCluster,
+        username: "testuser".to_string(),
+        password: "changeme".to_string(),
+        port: std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port(),
+        host: "127.0.0.1".to_string(),
+        generated_id: uuid::Uuid::new_v4().to_string(),
+        path: String::new(),
+        max_packet_size: String::new(),
+        volume_name: String::new(),
+        container_name: None,
+        options: std::collections::HashMap::from([
+            ("method".to_string(), serde_json::json!("physical")),
+            ("pitr".to_string(), serde_json::json!(true)),
+        ]),
+    }
+}
+
+fn log_stream_status(
+    cfg: &crate::services::config::DatabaseConfig,
+    action: &str,
+    cursor: Option<(u64, &str)>,
+) -> crate::services::api::models::agent::status::DatabaseStatus {
+    serde_json::from_value(serde_json::json!({
+        "dbms": "postgresql-cluster",
+        "generatedId": cfg.generated_id,
+        "storages": [],
+        "encrypt": false,
+        "data": {
+            "backup": {"action": false, "cron": null},
+            "restore": {"action": false},
+            "logStream": {
+                "action": action,
+                "cursor": cursor.map(|(position, lineage)| serde_json::json!({"position": position.to_string(), "lineage": lineage}))
+            }
+        }
+    }))
+    .unwrap()
+}
+
+async fn log_stream_service() -> (
+    wiremock::MockServer,
+    crate::services::log_stream::LogStreamService,
+) {
+    let server = wiremock::MockServer::start().await;
+    let service = crate::services::log_stream::LogStreamService::new(
+        crate::tests::domain::cluster::physical::api_context(&server, String::new()),
+    );
+    (server, service)
+}
+
+fn configs(
+    cfg: &crate::services::config::DatabaseConfig,
+) -> crate::services::config::DatabasesConfig {
+    crate::services::config::DatabasesConfig {
+        databases: vec![cfg.clone()],
+    }
+}
+
+async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !check() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_restarted_stream_resumes_from_the_later_cursor_on_its_lineage() {
+    use crate::services::api::models::agent::log_stream::LogStreamState;
+    let (_server, mut service) = log_stream_service().await;
+    let cfg = unreachable_source();
+    let reshipped = |seconds: u64| {
+        let mut changed = cfg.clone();
+        changed
+            .options
+            .insert("log_ship_seconds".to_string(), serde_json::json!(seconds));
+        changed
+    };
+    let restart = |service: &mut crate::services::log_stream::LogStreamService,
+                   changed: &crate::services::config::DatabaseConfig,
+                   cursor: (u64, &str)| {
+        service.reconcile(
+            &[log_stream_status(changed, "stream", Some(cursor))],
+            &configs(changed),
+        );
+        let report = service.reports()[&cfg.generated_id].clone();
+        assert_eq!(report.state, LogStreamState::Starting);
+        (report.position.unwrap(), report.lineage.unwrap())
+    };
+
+    restart(&mut service, &cfg, (200, "1:1"));
+    assert_eq!(
+        restart(&mut service, &reshipped(20), (100, "1:1")),
+        ("200".to_string(), "1:1".to_string())
+    );
+    assert_eq!(
+        restart(&mut service, &reshipped(30), (300, "1:1")),
+        ("300".to_string(), "1:1".to_string())
+    );
+    assert_eq!(
+        restart(&mut service, &reshipped(40), (100, "1:2")),
+        ("100".to_string(), "1:2".to_string())
+    );
+}
+
+#[tokio::test]
+async fn renaming_a_source_keeps_its_stream() {
+    let (_server, mut service) = log_stream_service().await;
+    let cfg = unreachable_source();
+    service.reconcile(&[log_stream_status(&cfg, "stream", None)], &configs(&cfg));
+    eventually("the setup failure", || {
+        service.reports()[&cfg.generated_id].error.is_some()
+    })
+    .await;
+
+    let renamed = crate::services::config::DatabaseConfig {
+        name: "renamed".to_string(),
+        ..cfg.clone()
+    };
+    service.reconcile(
+        &[log_stream_status(&renamed, "stream", None)],
+        &configs(&renamed),
+    );
+    assert!(service.reports()[&cfg.generated_id].error.is_some());
+}
+
+#[tokio::test]
+async fn a_retried_drop_keeps_the_last_position_and_lineage() {
+    let (_server, mut service) = log_stream_service().await;
+    let cfg = unreachable_source();
+    service.reconcile(
+        &[log_stream_status(&cfg, "stream", Some((200, "1:1")))],
+        &configs(&cfg),
+    );
+    for attempt in 1..=2 {
+        service.reconcile(&[log_stream_status(&cfg, "drop", None)], &configs(&cfg));
+        let report = service.reports()[&cfg.generated_id].clone();
+        assert_eq!(report.position.as_deref(), Some("200"), "attempt {attempt}");
+        assert_eq!(report.lineage.as_deref(), Some("1:1"), "attempt {attempt}");
+        eventually("the failed drop", || {
+            service.reports()[&cfg.generated_id].error.is_some()
+        })
+        .await;
+    }
+}
+
+#[test]
+fn a_broken_stream_keeps_the_error_that_broke_it() {
+    use crate::services::api::models::agent::log_stream::{LogStreamReport, LogStreamState};
+    use crate::services::log_stream::stream::{record_failure, rejection_state};
+    let report = |state: LogStreamState, error: &str| {
+        std::sync::Mutex::new(LogStreamReport {
+            state,
+            position: None,
+            lineage: None,
+            error: Some(error.to_string()),
+            gap: None,
+        })
+    };
+
+    let broken = report(LogStreamState::Broken, "the cause");
+    record_failure(
+        &broken,
+        "source",
+        anyhow::anyhow!("a later rejection"),
+        rejection_state(LogStreamState::Broken),
+    );
+    record_failure(
+        &broken,
+        "source",
+        anyhow::anyhow!("a later receiver failure"),
+        Some(LogStreamState::Broken),
+    );
+    let broken = broken.into_inner().unwrap();
+    assert_eq!(broken.state, LogStreamState::Broken);
+    assert_eq!(broken.error.as_deref(), Some("the cause"));
+
+    let stalled = report(LogStreamState::Stalled, "an earlier failure");
+    record_failure(
+        &stalled,
+        "source",
+        anyhow::anyhow!("the cause"),
+        Some(LogStreamState::Broken),
+    );
+    let stalled = stalled.into_inner().unwrap();
+    assert_eq!(stalled.state, LogStreamState::Broken);
+    assert_eq!(stalled.error.as_deref(), Some("the cause"));
+}
+
 mod recovery;
