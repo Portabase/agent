@@ -4,7 +4,7 @@ use crate::core::context::Context;
 use crate::domain::postgres::cluster::pitr::checks::{RequirementError, StreamFacts, preflight};
 use crate::domain::postgres::cluster::pitr::position::{format_lsn, lineage, parse_lsn};
 use crate::domain::postgres::cluster::pitr::reconcile::decide;
-use crate::domain::postgres::cluster::pitr::spool::{complete_segments, total_bytes};
+use crate::domain::postgres::cluster::pitr::spool::{list_complete, total_bytes};
 use crate::domain::postgres::cluster::pitr::{
     CursorFacts, Reconciliation, durable_slot, slots, work_slot,
 };
@@ -252,7 +252,7 @@ async fn cycle(
     let mut last_ship = Instant::now();
     loop {
         sleep(POLL).await;
-        let complete = match supervise(&mut receiver, cfg, &facts, &spool, limits) {
+        let complete = match supervise(&mut receiver, cfg, &facts, &spool, limits).await {
             Ok(complete) => complete,
             Err(error) => return Interruption::Receiver(error),
         };
@@ -278,7 +278,7 @@ async fn cycle(
                 tokio::select! {
                     outcome = &mut shipping => break outcome,
                     _ = sleep(POLL), if receiver_error.is_none() => {
-                        receiver_error = supervise(&mut receiver, cfg, &facts, &spool, limits).err();
+                        receiver_error = supervise(&mut receiver, cfg, &facts, &spool, limits).await.err();
                     }
                 }
             };
@@ -438,7 +438,7 @@ async fn empty_spool(spool: &Path) -> Result<()> {
         .with_context(|| format!("Cannot create {}", spool.display()))
 }
 
-fn supervise(
+async fn supervise(
     receiver: &mut Option<Receiver>,
     cfg: &DatabaseConfig,
     facts: &StreamFacts,
@@ -449,7 +449,7 @@ fn supervise(
         *receiver = None;
         return Err(error);
     }
-    let complete = total_bytes(&complete_segments(spool, facts.segment_size)?);
+    let complete = total_bytes(&list_complete(spool, facts.segment_size).await?);
     let over_limit = complete > limits.pause_bytes;
     if receiver.is_some() && over_limit {
         info!(

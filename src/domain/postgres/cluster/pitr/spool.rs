@@ -26,7 +26,7 @@ pub fn complete_segments(dir: &Path, segment_size: u64) -> Result<Vec<Segment>> 
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        if !metadata.is_file() {
+        if !metadata.is_file() || metadata.len() != segment_size {
             continue;
         }
         segments.push(Segment {
@@ -41,10 +41,22 @@ pub fn complete_segments(dir: &Path, segment_size: u64) -> Result<Vec<Segment>> 
     Ok(segments)
 }
 
-pub fn contiguous_run(segments: &[Segment], cursor: Option<u64>, segment_size: u64) -> Vec<Segment> {
+pub async fn list_complete(dir: &Path, segment_size: u64) -> Result<Vec<Segment>> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || complete_segments(&dir, segment_size)).await?
+}
+
+pub fn contiguous_run(
+    segments: &[Segment],
+    cursor: Option<(u32, u64)>,
+    segment_size: u64,
+) -> Vec<Segment> {
     let first = match cursor {
         None => 0,
-        Some(position) => match segments.iter().position(|segment| segment.start == position) {
+        Some((timeline, position)) => match segments
+            .iter()
+            .position(|segment| segment.timeline == timeline && segment.start == position)
+        {
             Some(index) => index,
             None => return Vec::new(),
         },

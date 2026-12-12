@@ -161,9 +161,16 @@ async fn preflight_refuses_an_unrunnable_waldump() {
 fn spool_with(names: &[&str]) -> tempfile::TempDir {
     let dir = tempfile::TempDir::new().unwrap();
     for name in names {
-        std::fs::write(dir.path().join(name), b"wal").unwrap();
+        std::fs::File::create(dir.path().join(name))
+            .unwrap()
+            .set_len(SEGMENT_SIZE)
+            .unwrap();
     }
     dir
+}
+
+fn names(segments: &[crate::domain::postgres::cluster::pitr::spool::Segment]) -> Vec<&str> {
+    segments.iter().map(|segment| segment.name.as_str()).collect()
 }
 
 #[test]
@@ -179,13 +186,42 @@ fn spool_lists_only_complete_segments() {
     let names: Vec<_> = segments.iter().map(|segment| segment.name.as_str()).collect();
     assert_eq!(names, ["000000010000000000000003", "000000010000000000000004"]);
     assert_eq!(segments[0].start, 0x3000000);
-    assert_eq!(segments[0].size_bytes, 3);
+    assert_eq!(segments[0].size_bytes, SEGMENT_SIZE);
 
-    let from_cursor = contiguous_run(&segments, Some(0x4000000), SEGMENT_SIZE);
+    let from_cursor = contiguous_run(&segments, Some((1, 0x4000000)), SEGMENT_SIZE);
     assert_eq!(from_cursor.len(), 1);
     assert_eq!(from_cursor[0].name, "000000010000000000000004");
     assert_eq!(contiguous_run(&segments, None, SEGMENT_SIZE).len(), 2);
-    assert!(contiguous_run(&segments, Some(0x9000000), SEGMENT_SIZE).is_empty());
+    assert!(contiguous_run(&segments, Some((1, 0x9000000)), SEGMENT_SIZE).is_empty());
+}
+
+#[test]
+fn spool_skips_segments_of_another_size() {
+    let dir = spool_with(&["000000010000000000000003"]);
+    std::fs::write(dir.path().join("000000010000000000000004"), b"wal").unwrap();
+    assert_eq!(
+        names(&complete_segments(dir.path(), SEGMENT_SIZE).unwrap()),
+        ["000000010000000000000003"]
+    );
+}
+
+#[test]
+fn contiguous_run_starts_on_the_cursor_timeline() {
+    let dir = spool_with(&[
+        "000000010000000000000003",
+        "000000010000000000000004",
+        "000000020000000000000004",
+        "000000020000000000000005",
+    ]);
+    let segments = complete_segments(dir.path(), SEGMENT_SIZE).unwrap();
+    assert_eq!(
+        names(&contiguous_run(&segments, Some((2, 0x4000000)), SEGMENT_SIZE)),
+        ["000000020000000000000004", "000000020000000000000005"]
+    );
+    assert_eq!(
+        names(&contiguous_run(&segments, Some((1, 0x4000000)), SEGMENT_SIZE)),
+        ["000000010000000000000004"]
+    );
 }
 
 #[test]

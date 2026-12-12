@@ -3,7 +3,7 @@ use crate::domain::postgres::cluster::pitr::checks::StreamFacts;
 use crate::domain::postgres::cluster::pitr::position::{
     lineage, parse_lsn, parse_segment_file_name, segment_file_name, segment_start,
 };
-use crate::domain::postgres::cluster::pitr::spool::{Segment, complete_segments, contiguous_run};
+use crate::domain::postgres::cluster::pitr::spool::{Segment, contiguous_run, list_complete};
 use crate::domain::postgres::cluster::pitr::waldump::last_commit;
 use crate::domain::postgres::cluster::pitr::{CursorFacts, durable_slot, slots};
 use crate::domain::postgres::connection::{connect, select_pg_path};
@@ -66,7 +66,7 @@ pub async fn once(
     };
     let bin_dir = select_pg_path(&facts.major.to_string());
 
-    let spooled = complete_segments(spool, segment_size)?;
+    let spooled = list_complete(spool, segment_size).await?;
     if let Some(position) = from {
         for archived in spooled
             .iter()
@@ -75,7 +75,11 @@ pub async fn once(
             tokio::fs::remove_file(&archived.path).await?;
         }
     }
-    let pending = contiguous_run(&spooled, from, segment_size);
+    let pending = contiguous_run(
+        &spooled,
+        from.map(|position| (facts.timeline, position)),
+        segment_size,
+    );
     if pending.is_empty() && !partial_holds_commit(&bin_dir, spool, segment_size).await? {
         return Ok(ShipOutcome::Nothing);
     }
@@ -92,7 +96,7 @@ pub async fn once(
     let switched = parse_lsn(&row.try_get::<_, String>(1)?)?;
     let target = segment_start(switched - 1, segment_size) + segment_size;
 
-    let run = wait_for_run(spool, from, target, segment_size).await?;
+    let run = wait_for_run(spool, facts.timeline, from, target, segment_size).await?;
     let (Some(first), Some(last)) = (run.first(), run.last()) else {
         return Ok(ShipOutcome::Nothing);
     };
@@ -188,13 +192,18 @@ async fn partial_holds_commit(bin_dir: &Path, spool: &Path, segment_size: u64) -
 
 async fn wait_for_run(
     spool: &Path,
+    timeline: u32,
     from: Option<u64>,
     target: u64,
     segment_size: u64,
 ) -> Result<Vec<Segment>> {
     let deadline = Instant::now() + SWITCH_WAIT;
     loop {
-        let run = contiguous_run(&complete_segments(spool, segment_size)?, from, segment_size);
+        let run = contiguous_run(
+            &list_complete(spool, segment_size).await?,
+            from.map(|position| (timeline, position)),
+            segment_size,
+        );
         let reached = run
             .last()
             .map_or(from.unwrap_or(0), |segment| segment.start + segment_size);
