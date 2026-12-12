@@ -65,6 +65,11 @@ fn wal_range_reads_manifest() {
     assert_eq!(manifest::wal_range(raw).unwrap(), (1, 0x2000028, 0x2000100));
     assert!(manifest::wal_range(br#"{"WAL-Ranges": []}"#).is_err());
     assert!(manifest::wal_range(b"not json").is_err());
+    let overflowing = br#"{"WAL-Ranges": [{"Timeline": 4294967296, "Start-LSN": "0/1000028", "End-LSN": "0/1000100"}]}"#;
+    assert_eq!(
+        manifest::wal_range(overflowing).unwrap_err().to_string(),
+        "WAL range Timeline is out of range"
+    );
 }
 
 #[test]
