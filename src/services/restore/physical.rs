@@ -4,10 +4,9 @@ use crate::domain::db2::restore as db2_restore;
 use crate::domain::postgres::cluster::physical::restore::{
     RestoredCluster, ensure_restore_root, log_start_commands, rebuild, rebuild_data_dir,
 };
-use crate::domain::postgres::cluster::pitr::position::segment_file_name;
 use crate::domain::postgres::cluster::pitr::recovery;
-use crate::domain::postgres::cluster::pitr::spool::{Segment, complete_segments, contiguous_run};
 use crate::domain::postgres::connection::select_pg_path;
+use crate::services::api::error::ApiError;
 use crate::services::api::models::agent::log_stream::{RestoreLogFile, RestoreLogs};
 use crate::services::api::models::agent::status::RestoreFile;
 use crate::services::backup::logger::JobLogger;
@@ -17,9 +16,10 @@ use crate::settings::CONFIG;
 use crate::utils::compress::decompress_large_tar_gz;
 use crate::utils::file::decrypt_file_stream_gcm;
 use crate::utils::locks::{DbOpLock, FileLock};
-use anyhow::{Context, Result, bail, ensure};
+use crate::utils::retry::{RetryPolicy, retry};
+use anyhow::{Context, Result, bail};
+use reqwest::StatusCode;
 use std::collections::VecDeque;
-use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -123,8 +123,23 @@ impl RestoreService {
         restore_root: &Path,
         logger: Arc<JobLogger>,
     ) -> Result<()> {
-        self.replay_logs_with_link_age(logs, restored, restore_root, logger, SIGNED_LINK_MAX_AGE)
-            .await
+        self.replay_logs_with_link_age(
+            logs,
+            restored,
+            restore_root,
+            Arc::clone(&logger),
+            SIGNED_LINK_MAX_AGE,
+        )
+        .await
+        .inspect_err(|_| {
+            logger.log(
+                "warn",
+                format!(
+                    "The rebuilt directory at {} was not prepared for WAL replay",
+                    restored.data_dir.display()
+                ),
+            )
+        })
     }
 
     pub(crate) async fn replay_logs_with_link_age(
@@ -141,24 +156,33 @@ impl RestoreService {
         let mut pending = VecDeque::new();
         let mut fetched_at = Instant::now();
         let mut offset = 0;
+        let mut declared: Option<(u64, u64)> = None;
         while offset < logs.count {
             if pending.is_empty() || fetched_at.elapsed() > link_max_age {
                 let (limit, expected) = match pending.len() as u64 {
                     0 => (LOG_PAGE_LIMIT, (logs.count - offset).min(LOG_PAGE_LIMIT)),
                     remaining => (remaining, remaining),
                 };
-                pending = self.log_page(&logs, offset, limit, expected).await?.into();
+                pending = self
+                    .log_page(&logs, offset, limit, expected, &logger)
+                    .await?
+                    .into();
                 fetched_at = Instant::now();
             }
             let file = pending
                 .pop_front()
                 .context("the dashboard sent an empty WAL archive page")?;
+            let start = archive_position(&file.start_position)?;
+            declared = Some((
+                declared.map_or(start, |(first_start, _)| first_start),
+                archive_position(&file.end_position)?,
+            ));
             let archive_dir = work_dir.path().join(offset.to_string());
             tokio::fs::create_dir(&archive_dir).await?;
             let archive = self
                 .download_log_archive(file, &archive_dir, logs.encryption_required)
                 .await?;
-            extract_segments(archive, segments_dir.clone()).await?;
+            recovery::extract_segments(archive, segments_dir.clone()).await?;
             tokio::fs::remove_dir_all(&archive_dir).await?;
             offset += 1;
             if offset % LOG_PAGE_LIMIT == 0 || offset == logs.count {
@@ -173,7 +197,7 @@ impl RestoreService {
             }
         }
 
-        let segments = archived_segments(&segments_dir)?;
+        let segments = recovery::archived_segments(&segments_dir, declared)?;
         let target_at = recovery::replay_target(
             &select_pg_path(&restored.major.to_string()),
             &segments,
@@ -211,17 +235,30 @@ impl RestoreService {
         offset: u64,
         limit: u64,
         expected: u64,
+        logger: &JobLogger,
     ) -> Result<Vec<RestoreLogFile>> {
-        let mut page = self
-            .ctx
-            .api
-            .restore_log_page(
-                &self.ctx.edge_key.agent_id,
-                &logs.restoration_id,
-                offset,
-                limit,
-            )
-            .await?;
+        let mut page = retry(
+            "Fetch of a WAL archive page",
+            logger,
+            &RetryPolicy::default(),
+            |_| async {
+                match self
+                    .ctx
+                    .api
+                    .restore_log_page(
+                        &self.ctx.edge_key.agent_id,
+                        &logs.restoration_id,
+                        offset,
+                        limit,
+                    )
+                    .await
+                {
+                    Err(error) if !transient(&error) => Ok(Err(error)),
+                    fetched => fetched.map(Ok),
+                }
+            },
+        )
+        .await??;
         if page.files.len() as u64 != expected {
             bail!(
                 "The dashboard sent {} WAL archive(s) from offset {offset} instead of {expected}",
@@ -371,34 +408,17 @@ fn is_encrypted(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "enc")
 }
 
-async fn extract_segments(archive: PathBuf, segments_dir: PathBuf) -> Result<()> {
-    tokio::task::spawn_blocking(move || {
-        tar::Archive::new(zstd::Decoder::new(File::open(&archive)?)?)
-            .unpack(&segments_dir)
-            .with_context(|| format!("could not extract {}", archive.display()))
-    })
-    .await?
+fn archive_position(text: &str) -> Result<u64> {
+    text.parse()
+        .with_context(|| format!("The dashboard sent an invalid WAL archive position {text}"))
 }
 
-fn archived_segments(segments_dir: &Path) -> Result<Vec<Segment>> {
-    let Some(first) = fs::read_dir(segments_dir)?.next().transpose()? else {
-        return Ok(Vec::new());
-    };
-    let segment_size = first.metadata()?.len();
-    ensure!(
-        segment_size.is_power_of_two(),
-        "{} is not a WAL segment",
-        first.path().display()
-    );
-    let segments = complete_segments(segments_dir, segment_size)?;
-    let run = contiguous_run(&segments, None, segment_size);
-    if let Some(last) = run.last()
-        && run.len() < segments.len()
-    {
-        bail!(
-            "WAL file {} is missing from the archived WAL; restore refused",
-            segment_file_name(last.timeline, last.start + segment_size, segment_size)
-        );
+fn transient(error: &ApiError) -> bool {
+    match error {
+        ApiError::Http(_) => true,
+        ApiError::HttpResponse { status, .. } => {
+            status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS
+        }
+        _ => false,
     }
-    Ok(segments)
 }

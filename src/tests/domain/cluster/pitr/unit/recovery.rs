@@ -2,7 +2,7 @@ use super::super::{SECRET, encrypted_bytes, master_key};
 use crate::domain::postgres::cluster::physical::restore::RestoredCluster;
 use crate::domain::postgres::cluster::pitr::position::segment_file_name;
 use crate::domain::postgres::cluster::pitr::recovery::{apply, replay_target, settings};
-use crate::domain::postgres::cluster::pitr::spool::{Segment, complete_segments};
+use crate::domain::postgres::cluster::pitr::spool::Segment;
 use crate::services::api::models::agent::log_stream::RestoreLogs;
 use crate::services::backup::logger::JobLogger;
 use crate::services::log_stream::ship::write_bundle;
@@ -193,18 +193,38 @@ async fn serve_archive(
     segments: &[u64],
     sealing: Sealing,
 ) -> Value {
+    let contents: Vec<(u64, Vec<u8>)> = segments
+        .iter()
+        .map(|segment| (*segment, fake_segment_name(*segment)[8..].as_bytes().to_vec()))
+        .collect();
+    serve_archive_holding(server, index, &contents, sealing).await
+}
+
+async fn serve_archive_holding(
+    server: &MockServer,
+    index: usize,
+    contents: &[(u64, Vec<u8>)],
+    sealing: Sealing,
+) -> Value {
     let dir = TempDir::new().unwrap();
-    for segment in segments {
-        let name = fake_segment_name(*segment);
-        std::fs::write(dir.path().join(&name), &name[8..]).unwrap();
-    }
+    let run: Vec<Segment> = contents
+        .iter()
+        .map(|(segment, content)| {
+            let name = fake_segment_name(*segment);
+            let path = dir.path().join(&name);
+            std::fs::write(&path, content).unwrap();
+            Segment {
+                name,
+                path,
+                timeline: 1,
+                start: segment * FAKE_SEGMENT_SIZE,
+                size_bytes: content.len() as u64,
+            }
+        })
+        .collect();
+    let segments: Vec<u64> = contents.iter().map(|(segment, _)| *segment).collect();
     let bundle = dir.path().join("bundle.tar.zst");
-    write_bundle(
-        &complete_segments(dir.path(), FAKE_SEGMENT_SIZE).unwrap(),
-        &bundle,
-    )
-    .await
-    .unwrap();
+    write_bundle(&run, &bundle).await.unwrap();
     let own_key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
     let (bytes, key_ciphertext) = match sealing {
         Sealing::Plain => (std::fs::read(&bundle).unwrap(), Value::Null),
@@ -467,6 +487,84 @@ async fn assert_refused(
     assert!(!replayed.restored.data_dir.join("recovery.signal").exists());
     assert_eq!(auto_conf(&replayed.restored), PREVIOUS_AUTO_CONF);
     assert_only_data_dir_left(replayed.restore_root.path());
+    assert_eq!(
+        replayed.messages.last().map(String::as_str),
+        Some(
+            format!(
+                "The rebuilt directory at {} was not prepared for WAL replay",
+                replayed.restored.data_dir.display()
+            )
+            .as_str()
+        )
+    );
+}
+
+#[tokio::test]
+async fn replay_refuses_a_segment_of_another_size() {
+    let server = MockServer::start().await;
+    let files = vec![
+        serve_archive(&server, 0, &[1], Sealing::Plain).await,
+        serve_archive_holding(&server, 1, &[(2, b"short".to_vec())], Sealing::Plain).await,
+    ];
+    assert_refused(
+        &server,
+        files,
+        logs(2, false),
+        "WAL file 000000010000000000000002 is 5 bytes instead of 16; restore refused",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn replay_refuses_archives_missing_their_declared_range() {
+    let server = MockServer::start().await;
+    let mut late_start = serve_archive(&server, 0, &[2, 3], Sealing::Plain).await;
+    late_start["startPosition"] = json!(FAKE_SEGMENT_SIZE.to_string());
+    assert_refused(
+        &server,
+        vec![late_start],
+        logs(1, false),
+        "WAL from 0/10 to 0/20 is missing from the archived WAL; restore refused",
+    )
+    .await;
+
+    let server = MockServer::start().await;
+    let first = serve_archive(&server, 0, &[1], Sealing::Plain).await;
+    let mut short_end = serve_archive(&server, 1, &[2], Sealing::Plain).await;
+    short_end["endPosition"] = json!((5 * FAKE_SEGMENT_SIZE).to_string());
+    assert_refused(
+        &server,
+        vec![first, short_end],
+        logs(2, false),
+        "WAL from 0/30 to 0/50 is missing from the archived WAL; restore refused",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn replay_retries_a_page_the_dashboard_failed_to_send() {
+    let server = MockServer::start().await;
+    let files = vec![serve_archive(&server, 0, &[1], Sealing::Plain).await];
+    Mock::given(method("GET"))
+        .and(path(PAGES_PATH))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let replayed = replay(&server, files, logs(1, false), None).await;
+    replayed.outcome.unwrap();
+
+    assert_eq!(
+        page_queries(&server).await,
+        ["offset=0&limit=100", "offset=0&limit=100"]
+    );
+    assert!(
+        replayed.messages[0].starts_with("Fetch of a WAL archive page attempt 1/"),
+        "{:#?}",
+        replayed.messages
+    );
 }
 
 #[tokio::test]

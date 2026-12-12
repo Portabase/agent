@@ -48,5 +48,9 @@ pub fn wal_range(raw: &[u8]) -> Result<(u32, u64, u64)> {
                 .with_context(|| format!("WAL range has no {name}"))?,
         )
     };
-    Ok((timeline as u32, lsn_field("Start-LSN")?, lsn_field("End-LSN")?))
+    Ok((
+        u32::try_from(timeline).context("WAL range Timeline is out of range")?,
+        lsn_field("Start-LSN")?,
+        lsn_field("End-LSN")?,
+    ))
 }
