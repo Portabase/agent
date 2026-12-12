@@ -69,6 +69,7 @@ impl Ledger {
         if !acceptable || self.reject_all {
             self.conflicts += 1;
             return ResponseTemplate::new(409)
+                .set_delay(self.declare_delay)
                 .set_body_json(json!({"cursor": cursor_json(&self.cursor)}));
         }
         self.declares.push(body);
@@ -991,4 +992,163 @@ async fn config_change_restarts_the_stream() {
     })
     .await;
     assert_ne!(service.reports()[&generated_id].state, LogStreamState::Broken);
+}
+
+async fn terminate_receiver(source: &Source) {
+    connection::connect(&source.cfg)
+        .await
+        .unwrap()
+        .execute(
+            "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = $1 AND active",
+            &[&work_slot(&source.cfg.generated_id)],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn receiver_exit_during_an_accepted_ship_keeps_the_stream_healthy() {
+    let source = source().await;
+    source.ledger.lock().unwrap().declare_delay = Duration::from_secs(25);
+    let running = start(&source, &source.cfg, None, ShipLimits::default());
+    eventually("the receiver", 30, async || source.receiving().await).await;
+    source.write(100).await;
+    eventually("a declare", 60, async || source.declares().len() == 1).await;
+    terminate_receiver(&source).await;
+    eventually("the accepted archive", 60, async || source.accepted().len() == 1).await;
+    eventually("the receiver back", 60, async || source.receiving().await).await;
+    let broke = running.reached(LogStreamState::Broken);
+    let report = running.report();
+    running.stop().await;
+
+    assert!(!broke);
+    assert_eq!(report.position, source.accepted()[0]["endPosition"].as_str().map(str::to_string));
+}
+
+#[tokio::test]
+async fn receiver_exit_during_a_rejected_ship_keeps_the_dashboard_cursor() {
+    let source = source().await;
+    let facts = preflight(&source.cfg).await.unwrap();
+    source.ledger.lock().unwrap().declare_delay = Duration::from_secs(3);
+    let running = start(&source, &source.cfg, None, ShipLimits::default());
+    eventually("the receiver", 30, async || source.receiving().await).await;
+    source.write(100).await;
+    let client = connection::connect(&source.cfg).await.unwrap();
+    let ahead = switch_lsn(&client).await.div_ceil(SEGMENT_SIZE) * SEGMENT_SIZE;
+    source.ledger.lock().unwrap().cursor = Some((
+        ahead,
+        lineage(facts.system_identifier, facts.timeline),
+        Value::Null,
+    ));
+    source.write(100).await;
+    eventually("a rejected declare", 60, async || source.ledger.lock().unwrap().conflicts == 1).await;
+    terminate_receiver(&source).await;
+    eventually("an accepted archive", 90, async || source.accepted().len() == 1).await;
+    running.stop().await;
+
+    assert_eq!(source.ledger.lock().unwrap().conflicts, 1);
+    assert_eq!(position_of(&source.accepted()[0], "startPosition"), ahead);
+}
+
+#[tokio::test]
+async fn a_paused_ship_does_not_switch_wal() {
+    use crate::domain::postgres::cluster::pitr::position::segment_start;
+    use crate::domain::postgres::connection::select_pg_path;
+    use crate::services::log_stream::ship::{ShipOutcome, once};
+    let source = source().await;
+    let facts = preflight(&source.cfg).await.unwrap();
+    let client = connection::connect(&source.cfg).await.unwrap();
+    let durable = durable_slot(&source.cfg.generated_id);
+    let work = work_slot(&source.cfg.generated_id);
+    slots::create_durable(&client, &durable).await.unwrap();
+    slots::recopy_work(&client, &durable, &work).await.unwrap();
+    source.write(100).await;
+    switch_lsn(&client).await;
+    source.write(100).await;
+    let written = source.current_lsn().await;
+
+    let spool = spool_of(&source.cfg);
+    std::fs::create_dir_all(&spool).unwrap();
+    let received = std::process::Command::new(select_pg_path("18").join("pg_receivewal"))
+        .args(["-w", "--no-loop", "-D"])
+        .arg(&spool)
+        .arg(format!("--slot={work}"))
+        .arg(format!("--endpos={}", format_lsn(written)))
+        .args(["-h", &source.cfg.host, "-p", &source.cfg.port.to_string(), "-U", &source.cfg.username])
+        .env("PGPASSWORD", &source.cfg.password)
+        .output()
+        .unwrap();
+    assert!(received.status.success(), "{}", String::from_utf8_lossy(&received.stderr));
+    slots::drop_if_exists(&client, &work).await.unwrap();
+
+    let mut ship_client = None;
+    let (mut cursor, mut gap, mut covered_until) = (None, false, None);
+    let started = Instant::now();
+    let outcome = once(
+        &source.ctx,
+        &source.cfg,
+        &facts,
+        &spool,
+        &mut ship_client,
+        &mut cursor,
+        &mut gap,
+        &mut covered_until,
+        &[storage()],
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(outcome, ShipOutcome::Accepted { .. }), "{outcome:?}");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(
+        segment_start(source.current_lsn().await, SEGMENT_SIZE),
+        segment_start(written, SEGMENT_SIZE)
+    );
+    assert!(source.declares()[0]["lastCommitAt"].is_string(), "{:#?}", source.declares());
+}
+
+#[tokio::test]
+async fn a_gap_forgets_the_coverage_before_it() {
+    let source = source().await;
+    let first = start(&source, &source.cfg, None, ShipLimits::default());
+    source.write(100).await;
+    eventually("a first archive", 60, async || source.accepted().len() == 1).await;
+    first.stop().await;
+    let old_cursor = source.cursor().unwrap();
+    assert!(old_cursor.covered_until.is_some());
+
+    eventually("the work slot released", 30, async || !source.receiving().await).await;
+    let client = connection::connect(&source.cfg).await.unwrap();
+    slots::drop_if_exists(&client, &work_slot(&source.cfg.generated_id)).await.unwrap();
+    slots::drop_if_exists(&client, &durable_slot(&source.cfg.generated_id)).await.unwrap();
+    source.write(100).await;
+    switch_lsn(&client).await;
+    client.batch_execute("CHECKPOINT").await.unwrap();
+    let transaction = connection::connect(&source.cfg).await.unwrap();
+    transaction.batch_execute("BEGIN").await.unwrap();
+    transaction
+        .batch_execute(
+            "INSERT INTO marks (payload) SELECT repeat('x', 1000) FROM generate_series(1, 60000)",
+        )
+        .await
+        .unwrap();
+
+    let limits = ShipLimits { ship_bytes: 64 * MIB, pause_bytes: 16 * MIB };
+    let running = start(&source, &source.cfg, Some(old_cursor), limits);
+    eventually("a reported gap", 30, async || running.report().gap.is_some()).await;
+    eventually("the receiver paused over the limit", 60, async || {
+        let complete = complete_segments(&spool_of(&source.cfg), SEGMENT_SIZE)
+            .map(|segments| total_bytes(&segments))
+            .unwrap_or(0);
+        complete > limits.pause_bytes && !source.receiving().await
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(SHIP_SECONDS + 5)).await;
+    let declares = source.declares();
+    running.stop().await;
+    transaction.batch_execute("COMMIT").await.unwrap();
+
+    assert_eq!(declares.len(), 1, "{declares:#?}");
 }

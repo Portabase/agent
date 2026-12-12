@@ -28,6 +28,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
+use tokio_postgres::Client;
 use tracing::{info, warn};
 
 const SWITCH_WAIT: Duration = Duration::from_secs(10);
@@ -52,11 +53,13 @@ pub async fn once(
     cfg: &DatabaseConfig,
     facts: &StreamFacts,
     spool: &Path,
+    client: &mut Option<Client>,
     cursor: &mut Option<CursorFacts>,
     gap: &mut bool,
     covered_until: &mut Option<DateTime<Utc>>,
     storages: &[DatabaseStorage],
     encrypt: bool,
+    paused: bool,
 ) -> Result<ShipOutcome> {
     let segment_size = facts.segment_size;
     let from = if *gap {
@@ -80,30 +83,32 @@ pub async fn once(
         from.map(|position| (facts.timeline, position)),
         segment_size,
     );
-    if pending.is_empty() && !partial_holds_commit(&bin_dir, spool, segment_size).await? {
+    if pending.is_empty()
+        && (paused || !partial_holds_commit(&bin_dir, spool, segment_size).await?)
+    {
         return Ok(ShipOutcome::Nothing);
     }
 
-    let client = connect(cfg).await?;
-    let row = client
-        .query_one(
-            "SELECT floor(extract(epoch FROM now()) * 1000000)::int8, pg_switch_wal()::text",
-            &[],
-        )
-        .await?;
-    let switched_at = DateTime::from_timestamp_micros(row.try_get(0)?)
-        .ok_or_else(|| anyhow!("The server returned an invalid time"))?;
-    let switched = parse_lsn(&row.try_get::<_, String>(1)?)?;
-    let target = segment_start(switched - 1, segment_size) + segment_size;
-
-    let run = wait_for_run(spool, facts.timeline, from, target, segment_size).await?;
+    let client = source_client(cfg, client).await?;
+    let switched = match paused {
+        true => None,
+        false => Some(switch(client, segment_size).await?),
+    };
+    let run = match switched {
+        Some((_, target)) => {
+            wait_for_run(spool, facts.timeline, from, target, segment_size).await?
+        }
+        None => pending,
+    };
     let (Some(first), Some(last)) = (run.first(), run.last()) else {
         return Ok(ShipOutcome::Nothing);
     };
     let start = first.start;
     let end = last.start + segment_size;
     let last_commit_at = last_commit(&bin_dir, &run).await?;
-    if end < target {
+    if let Some((_, target)) = switched
+        && end < target
+    {
         info!(
             "Log stream {}: {} is not complete yet, archiving up to {}",
             cfg.generated_id,
@@ -111,11 +116,11 @@ pub async fn once(
             last.name
         );
     }
-    let covered = match (last_commit_at, *covered_until) {
-        _ if end >= target => switched_at,
-        (Some(commit), _) => commit,
-        (None, Some(previous)) => previous,
-        (None, None) => return Ok(ShipOutcome::Waiting),
+    let covered = match (switched, last_commit_at, *covered_until) {
+        (Some((switched_at, target)), _, _) if end >= target => switched_at,
+        (_, Some(commit), _) => commit,
+        (_, None, Some(previous)) => previous,
+        (_, None, None) => return Ok(ShipOutcome::Waiting),
     };
 
     let lineage = lineage(facts.system_identifier, facts.timeline);
@@ -155,11 +160,38 @@ pub async fn once(
     });
     *gap = false;
     *covered_until = Some(covered);
-    slots::advance(&client, &durable_slot(&cfg.generated_id), end).await?;
+    slots::advance(client, &durable_slot(&cfg.generated_id), end).await?;
     for segment in &run {
         tokio::fs::remove_file(&segment.path).await?;
     }
     Ok(ShipOutcome::Accepted { end })
+}
+
+async fn switch(client: &Client, segment_size: u64) -> Result<(DateTime<Utc>, u64)> {
+    let row = client
+        .query_one(
+            "SELECT floor(extract(epoch FROM now()) * 1000000)::int8, pg_switch_wal()::text",
+            &[],
+        )
+        .await?;
+    let switched_at = DateTime::from_timestamp_micros(row.try_get(0)?)
+        .ok_or_else(|| anyhow!("The server returned an invalid time"))?;
+    let switched = parse_lsn(&row.try_get::<_, String>(1)?)?;
+    Ok((
+        switched_at,
+        segment_start(switched - 1, segment_size) + segment_size,
+    ))
+}
+
+async fn source_client<'a>(
+    cfg: &DatabaseConfig,
+    client: &'a mut Option<Client>,
+) -> Result<&'a Client> {
+    let open = match client.take().filter(|open| !open.is_closed()) {
+        Some(open) => open,
+        None => connect(cfg).await?,
+    };
+    Ok(client.insert(open))
 }
 
 async fn partial_holds_commit(bin_dir: &Path, spool: &Path, segment_size: u64) -> Result<bool> {

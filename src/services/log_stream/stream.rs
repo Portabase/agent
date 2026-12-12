@@ -246,11 +246,12 @@ async fn cycle(
     report: &Mutex<LogStreamReport>,
 ) -> Interruption {
     let spool = spool_dir(&cfg.generated_id);
-    let (facts, receiver) = match prepare(cfg, &spool, stream, report).await {
+    let (facts, receiver, client) = match prepare(cfg, &spool, stream, report).await {
         Ok(prepared) => prepared,
         Err(error) => return Interruption::Setup(error),
     };
     let mut receiver = Some(receiver);
+    let mut client = Some(client);
     let mut last_ship = Instant::now();
     loop {
         sleep(POLL).await;
@@ -268,11 +269,13 @@ async fn cycle(
                 cfg,
                 &facts,
                 &spool,
+                &mut client,
                 &mut stream.cursor,
                 &mut stream.gap,
                 &mut stream.covered_until,
                 storages,
                 encrypt,
+                receiver.is_none(),
             );
             tokio::pin!(shipping);
             let mut receiver_error = None;
@@ -286,11 +289,17 @@ async fn cycle(
             };
             (outcome, receiver_error)
         };
-        if let Some(error) = receiver_error {
-            return Interruption::Receiver(error);
-        }
-        match outcome {
-            Ok(ShipOutcome::Nothing) => {}
+        let healthy = match outcome {
+            Ok(ShipOutcome::Rejected(cursor)) => return Interruption::Rejected(cursor),
+            Ok(ShipOutcome::Accepted { end }) => {
+                update(report, |report| {
+                    report.position = Some(end.to_string());
+                    report.gap = None;
+                });
+                true
+            }
+            _ if receiver_error.is_some() => false,
+            Ok(ShipOutcome::Nothing) => true,
             Ok(ShipOutcome::Waiting) => {
                 if stream.healthy_at.elapsed() > interval * UNACKNOWLEDGED_INTERVALS {
                     update(report, |report| {
@@ -300,22 +309,20 @@ async fn cycle(
                         );
                     });
                 }
-                continue;
+                false
             }
-            Ok(ShipOutcome::Accepted { end }) => {
-                update(report, |report| {
-                    report.position = Some(end.to_string());
-                    report.gap = None;
-                });
-            }
-            Ok(ShipOutcome::Rejected(cursor)) => return Interruption::Rejected(cursor),
             Err(error) => return Interruption::Ship(error),
+        };
+        if healthy {
+            stream.healthy_at = Instant::now();
+            update(report, |report| {
+                report.state = LogStreamState::Streaming;
+                report.error = None;
+            });
         }
-        stream.healthy_at = Instant::now();
-        update(report, |report| {
-            report.state = LogStreamState::Streaming;
-            report.error = None;
-        });
+        if let Some(error) = receiver_error {
+            return Interruption::Receiver(error);
+        }
     }
 }
 
@@ -324,7 +331,7 @@ async fn prepare(
     spool: &Path,
     stream: &mut StreamState,
     report: &Mutex<LogStreamReport>,
-) -> Result<(StreamFacts, Receiver)> {
+) -> Result<(StreamFacts, Receiver, Client)> {
     let facts = preflight(cfg).await?;
     let lineage = lineage(facts.system_identifier, facts.timeline);
     let client = connect(cfg).await?;
@@ -379,6 +386,7 @@ async fn prepare(
                     cfg.generated_id
                 );
                 stream.gap = true;
+                stream.covered_until = None;
                 update(report, |report| {
                     report.gap = Some(LogGap {
                         from: from.to_string(),
@@ -412,7 +420,7 @@ async fn prepare(
             report.state = LogStreamState::Streaming;
         }
     });
-    Ok((facts, receiver))
+    Ok((facts, receiver, client))
 }
 
 async fn copy_work_slot(client: &Client, durable: &str, work: &str) -> Result<()> {
