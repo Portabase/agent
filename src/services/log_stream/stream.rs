@@ -186,7 +186,9 @@ pub async fn run(
                     record_failure(
                         &report,
                         &cfg.generated_id,
-                        anyhow!("The dashboard keeps rejecting the archives: it holds another position"),
+                        anyhow!(
+                            "The dashboard keeps rejecting the archives: it holds another position"
+                        ),
                         Some(LogStreamState::Stalled),
                     );
                 }
@@ -317,7 +319,11 @@ async fn prepare(
     let lineage = lineage(facts.system_identifier, facts.timeline);
     let client = connect(cfg).await?;
     let durable = durable_slot(&cfg.generated_id);
-    if let Some(cursor) = stream.cursor.as_ref().filter(|cursor| cursor.lineage == lineage) {
+    if let Some(cursor) = stream
+        .cursor
+        .as_ref()
+        .filter(|cursor| cursor.lineage == lineage)
+    {
         let flush = parse_lsn(
             &client
                 .query_one("SELECT pg_current_wal_flush_lsn()::text", &[])
