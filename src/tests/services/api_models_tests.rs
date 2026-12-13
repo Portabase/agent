@@ -589,12 +589,14 @@ fn log_stream_info_deserializes() {
     let cursor = info.cursor.unwrap();
     assert_eq!(cursor.position, "18446744073709551615");
     assert!(cursor.covered_until.is_none());
+    assert!(cursor.tail_hash.is_none());
 
     let covered: crate::services::api::models::agent::log_stream::LogCursor = serde_json::from_value(json!({
-        "position": "100", "lineage": "7301:1", "coveredUntil": "2026-12-11T10:00:00.123456Z"
+        "position": "100", "lineage": "7301:1", "coveredUntil": "2026-12-11T10:00:00.123456Z", "tailHash": "ab".repeat(32)
     }))
     .unwrap();
     assert_eq!(covered.covered_until.unwrap().to_rfc3339(), "2026-12-11T10:00:00.123456+00:00");
+    assert_eq!(covered.tail_hash, Some("ab".repeat(32)));
     let logs = status.data.restore.logs.unwrap();
     assert_eq!((logs.count, logs.encryption_required), (3, false));
     assert!(logs.target_at.is_some());

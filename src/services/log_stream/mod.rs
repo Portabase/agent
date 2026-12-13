@@ -319,7 +319,10 @@ impl LogStreamService {
     }
 }
 
-fn later_cursor(ping: Option<LogCursor>, previous: Option<LogStreamReport>) -> Option<LogCursor> {
+pub(crate) fn later_cursor(
+    ping: Option<LogCursor>,
+    previous: Option<LogStreamReport>,
+) -> Option<LogCursor> {
     let ping = ping?;
     let accepted = previous
         .filter(|report| report.lineage.as_deref() == Some(ping.lineage.as_str()))
@@ -332,6 +335,7 @@ fn later_cursor(ping: Option<LogCursor>, previous: Option<LogStreamReport>) -> O
     Some(match accepted {
         Some(position) => LogCursor {
             position: position.to_string(),
+            tail_hash: None,
             ..ping
         },
         None => ping,

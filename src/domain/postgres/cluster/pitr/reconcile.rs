@@ -20,6 +20,9 @@ pub fn decide(
         },
         (Some(cursor), Some(restart)) => match cursor.position.cmp(&restart) {
             std::cmp::Ordering::Equal => Reconciliation::Resume,
+            std::cmp::Ordering::Greater if cursor.tail_hash.is_some() => {
+                Reconciliation::VerifyTail(cursor.position)
+            }
             std::cmp::Ordering::Greater => Reconciliation::AdvanceDurable(cursor.position),
             std::cmp::Ordering::Less => Reconciliation::Gap {
                 from: cursor.position,

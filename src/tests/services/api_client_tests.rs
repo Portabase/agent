@@ -121,6 +121,7 @@ fn declare_body() -> crate::services::api::models::agent::log_stream::LogArchive
         covered_until: chrono::Utc::now(),
         last_commit_at: None,
         gap: false,
+        tail_hash: "ab".repeat(32),
         meta: serde_json::json!({}),
     }
 }
@@ -134,7 +135,7 @@ async fn declare_conflict_returns_dashboard_cursor() {
         .and(path(route.as_str()))
         .respond_with(
             ResponseTemplate::new(409)
-                .set_body_json(serde_json::json!({"cursor": {"position": "200", "lineage": "7301:1"}})),
+                .set_body_json(serde_json::json!({"cursor": {"position": "200", "lineage": "7301:1", "tailHash": "cd".repeat(32)}})),
         )
         .up_to_n_times(1)
         .mount(&server)
@@ -153,7 +154,10 @@ async fn declare_conflict_returns_dashboard_cursor() {
 
     let client = ApiClient::new(server.uri());
     match client.log_archive_declare(AGENT_ID, &declare_body()).await.unwrap() {
-        DeclareOutcome::Conflict(Some(cursor)) => assert_eq!(cursor.position, "200"),
+        DeclareOutcome::Conflict(Some(cursor)) => {
+            assert_eq!(cursor.position, "200");
+            assert_eq!(cursor.tail_hash, Some("cd".repeat(32)));
+        }
         other => panic!("{other:?}"),
     }
     match client.log_archive_declare(AGENT_ID, &declare_body()).await.unwrap() {
@@ -163,6 +167,9 @@ async fn declare_conflict_returns_dashboard_cursor() {
         }
         other => panic!("{other:?}"),
     }
+    let sent: serde_json::Value =
+        serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+    assert_eq!(sent["tailHash"], "ab".repeat(32));
 }
 
 #[tokio::test]

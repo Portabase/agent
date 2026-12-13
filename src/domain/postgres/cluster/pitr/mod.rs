@@ -17,6 +17,7 @@ pub struct SlotState {
 pub struct CursorFacts {
     pub position: u64,
     pub lineage: String,
+    pub tail_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub enum Reconciliation {
     CreateFresh,
     Resume,
     AdvanceDurable(u64),
+    VerifyTail(u64),
     Gap { from: u64, recreate: bool },
     NewLineage,
 }

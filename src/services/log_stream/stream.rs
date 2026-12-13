@@ -42,6 +42,7 @@ struct StreamState {
     gap: bool,
     covered_until: Option<DateTime<Utc>>,
     healthy_at: Instant,
+    refused: Option<String>,
 }
 
 enum Interruption {
@@ -133,6 +134,7 @@ fn cursor_facts(cursor: LogCursor) -> Option<CursorFacts> {
     Some(CursorFacts {
         position: cursor.position.parse().ok()?,
         lineage: cursor.lineage,
+        tail_hash: cursor.tail_hash,
     })
 }
 
@@ -188,6 +190,7 @@ pub async fn run(
         cursor: cursor.and_then(cursor_facts),
         gap: false,
         healthy_at: Instant::now(),
+        refused: None,
     };
     let mut backoff = MIN_BACKOFF;
     loop {
@@ -261,10 +264,11 @@ async fn cycle(
     report: &Mutex<LogStreamReport>,
 ) -> Interruption {
     let spool = spool_dir(&cfg.generated_id);
-    let (facts, receiver, client) = match prepare(cfg, &spool, stream, report).await {
-        Ok(prepared) => prepared,
-        Err(error) => return Interruption::Setup(error),
-    };
+    let (facts, receiver, client, mut unverified_tail) =
+        match prepare(cfg, &spool, stream, report).await {
+            Ok(prepared) => prepared,
+            Err(error) => return Interruption::Setup(error),
+        };
     let mut receiver = Some(receiver);
     let mut client = Some(client);
     let mut last_ship = Instant::now();
@@ -278,6 +282,17 @@ async fn cycle(
             continue;
         }
         last_ship = Instant::now();
+        if let Some(cursor) = &unverified_tail {
+            match ship::verify_tail(cfg, &facts, &spool, &mut client, cursor).await {
+                Ok(true) => unverified_tail = None,
+                Ok(false) => continue,
+                Err(error) if error.is::<RequirementError>() => {
+                    stream.refused = Some(error.to_string());
+                    return Interruption::Setup(error);
+                }
+                Err(error) => return Interruption::Ship(error),
+            }
+        }
         let (outcome, receiver_error) = {
             let shipping = ship::once(
                 ctx,
@@ -346,7 +361,10 @@ async fn prepare(
     spool: &Path,
     stream: &mut StreamState,
     report: &Mutex<LogStreamReport>,
-) -> Result<(StreamFacts, Receiver, Client)> {
+) -> Result<(StreamFacts, Receiver, Client, Option<CursorFacts>)> {
+    if let Some(refusal) = &stream.refused {
+        return Err(RequirementError(refusal.clone()).into());
+    }
     let facts = preflight(cfg).await?;
     let lineage = lineage(facts.system_identifier, facts.timeline);
     let client = connect(cfg).await?;
@@ -372,6 +390,7 @@ async fn prepare(
         }
     }
     let slot = slots::state(&client, &durable).await?;
+    let mut unverified_tail = None;
     match decide(stream.cursor.as_ref(), slot.as_ref(), &lineage) {
         Reconciliation::CreateFresh => {
             slots::drop_if_exists(&client, &durable).await?;
@@ -384,6 +403,13 @@ async fn prepare(
                 cfg.generated_id
             );
             slots::advance(&client, &durable, position).await?;
+        }
+        Reconciliation::VerifyTail(position) => {
+            info!(
+                "Log stream {}: {durable} is behind the accepted cursor {position}, comparing the server's WAL with the archive first",
+                cfg.generated_id
+            );
+            unverified_tail = stream.cursor.clone();
         }
         Reconciliation::Gap { from, recreate } => {
             let restart_lsn = match slot.and_then(|slot| slot.restart_lsn) {
@@ -435,7 +461,7 @@ async fn prepare(
             report.state = LogStreamState::Streaming;
         }
     });
-    Ok((facts, receiver, client))
+    Ok((facts, receiver, client, unverified_tail))
 }
 
 async fn copy_work_slot(client: &Client, durable: &str, work: &str) -> Result<()> {

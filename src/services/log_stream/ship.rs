@@ -1,9 +1,11 @@
 use crate::core::context::Context;
-use crate::domain::postgres::cluster::pitr::checks::StreamFacts;
+use crate::domain::postgres::cluster::pitr::checks::{RequirementError, StreamFacts};
 use crate::domain::postgres::cluster::pitr::position::{
-    lineage, parse_lsn, parse_segment_file_name, segment_file_name, segment_start,
+    format_lsn, lineage, parse_lsn, parse_segment_file_name, segment_file_name, segment_start,
 };
-use crate::domain::postgres::cluster::pitr::spool::{Segment, contiguous_run, list_complete};
+use crate::domain::postgres::cluster::pitr::spool::{
+    Segment, contiguous_run, list_complete, segment_hash, tail_segment,
+};
 use crate::domain::postgres::cluster::pitr::waldump::last_commit;
 use crate::domain::postgres::cluster::pitr::{CursorFacts, durable_slot, slots};
 use crate::domain::postgres::connection::{connect, select_pg_path};
@@ -129,6 +131,7 @@ pub async fn once(
     };
 
     let lineage = lineage(facts.system_identifier, facts.timeline);
+    let tail_hash = segment_hash(&last.path).await?;
     let bundle = spool.join(format!("{}-{}.tar.zst", first.name, last.name));
     let declare = LogArchiveDeclare {
         generated_id: cfg.generated_id.clone(),
@@ -138,6 +141,7 @@ pub async fn once(
         covered_until: covered,
         last_commit_at,
         gap: *gap,
+        tail_hash: tail_hash.clone(),
         meta: json!({
             "timeline": first.timeline,
             "firstSegment": first.name,
@@ -162,6 +166,7 @@ pub async fn once(
     *cursor = Some(CursorFacts {
         position: end,
         lineage,
+        tail_hash: Some(tail_hash),
     });
     *gap = false;
     *covered_until = Some(covered);
@@ -173,6 +178,43 @@ pub async fn once(
         tokio::fs::remove_file(&segment.path).await?;
     }
     Ok(ShipOutcome::Accepted { end })
+}
+
+pub async fn verify_tail(
+    cfg: &DatabaseConfig,
+    facts: &StreamFacts,
+    spool: &Path,
+    client: &mut Option<Client>,
+    cursor: &CursorFacts,
+) -> Result<bool> {
+    let segment_size = facts.segment_size;
+    let spooled = list_complete(spool, segment_size).await?;
+    let Some(tail) = tail_segment(&spooled, facts.timeline, cursor.position, segment_size) else {
+        for earlier in spooled
+            .iter()
+            .filter(|segment| segment.start + segment_size < cursor.position)
+        {
+            tokio::fs::remove_file(&earlier.path).await?;
+        }
+        return Ok(false);
+    };
+    if Some(segment_hash(&tail.path).await?) != cursor.tail_hash {
+        return Err(RequirementError(format!(
+            "The server's WAL before {} differs from the archived WAL: the source was restored or rolled back. Turn point-in-time recovery off and on again, then take a new full backup.",
+            format_lsn(cursor.position)
+        ))
+        .into());
+    }
+    let durable = durable_slot(&cfg.generated_id);
+    info!(
+        "Log stream {}: {} matches the archive, advancing {durable}",
+        cfg.generated_id, tail.name
+    );
+    on_source(cfg, client, SOURCE_QUERY_TIMEOUT, async |source| {
+        slots::advance(source, &durable, cursor.position).await
+    })
+    .await?;
+    Ok(true)
 }
 
 async fn switch(client: &Client, segment_size: u64) -> Result<(DateTime<Utc>, u64)> {

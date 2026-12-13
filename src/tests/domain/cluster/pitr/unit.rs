@@ -3,7 +3,9 @@ use crate::domain::postgres::cluster::pitr::position::{
 };
 use crate::domain::postgres::cluster::pitr::checks::proposed_slot_limit_gb;
 use crate::domain::postgres::cluster::pitr::reconcile::decide;
-use crate::domain::postgres::cluster::pitr::spool::{complete_segments, contiguous_run};
+use crate::domain::postgres::cluster::pitr::spool::{
+    complete_segments, contiguous_run, segment_hash, tail_segment,
+};
 use crate::domain::postgres::cluster::pitr::waldump::parse_last_commit;
 use crate::domain::postgres::cluster::pitr::{
     durable_slot, work_slot, CursorFacts, Reconciliation, SlotState,
@@ -33,6 +35,7 @@ fn cursor(position: u64, lineage: &str) -> CursorFacts {
     CursorFacts {
         position,
         lineage: lineage.to_string(),
+        tail_hash: None,
     }
 }
 
@@ -117,6 +120,55 @@ fn reconcile_cases() {
     assert_eq!(
         decide(None, Some(&slot(Some(100), None)), "1:1"),
         Reconciliation::Resume
+    );
+}
+
+#[test]
+fn a_hashed_cursor_ahead_of_the_slot_verifies_the_tail_before_advancing() {
+    let hashed = CursorFacts {
+        tail_hash: Some("ab".repeat(32)),
+        ..cursor(200, "1:1")
+    };
+    assert_eq!(
+        decide(Some(&hashed), Some(&slot(Some(100), None)), "1:1"),
+        Reconciliation::VerifyTail(200)
+    );
+    assert_eq!(
+        decide(Some(&hashed), Some(&slot(Some(200), None)), "1:1"),
+        Reconciliation::Resume
+    );
+}
+
+#[test]
+fn a_later_local_position_drops_the_dashboard_tail_hash() {
+    use crate::services::api::models::agent::log_stream::{
+        LogCursor, LogStreamReport, LogStreamState,
+    };
+    use crate::services::log_stream::later_cursor;
+    let ping = LogCursor {
+        position: "100".to_string(),
+        lineage: "1:1".to_string(),
+        covered_until: None,
+        tail_hash: Some("ab".repeat(32)),
+    };
+    let reported = |position: &str| LogStreamReport {
+        state: LogStreamState::Streaming,
+        position: Some(position.to_string()),
+        lineage: Some("1:1".to_string()),
+        error: None,
+        gap: None,
+    };
+    assert_eq!(
+        later_cursor(Some(ping.clone()), Some(reported("200"))),
+        Some(LogCursor {
+            position: "200".to_string(),
+            tail_hash: None,
+            ..ping.clone()
+        })
+    );
+    assert_eq!(
+        later_cursor(Some(ping.clone()), Some(reported("100"))),
+        Some(ping)
     );
 }
 
@@ -235,6 +287,53 @@ fn contiguous_run_stops_at_hole_and_timeline_change() {
     let fork = spool_with(&["000000010000000000000003", "000000020000000000000004"]);
     let segments = complete_segments(fork.path(), SEGMENT_SIZE).unwrap();
     assert_eq!(contiguous_run(&segments, None, SEGMENT_SIZE).len(), 1);
+}
+
+#[test]
+fn the_tail_is_the_segment_ending_at_the_cursor_on_its_timeline() {
+    let dir = spool_with(&[
+        "000000010000000000000003",
+        "000000010000000000000004",
+        "000000020000000000000004",
+        "000000010000000000000005",
+    ]);
+    let segments = complete_segments(dir.path(), SEGMENT_SIZE).unwrap();
+    let tail = |timeline: u32, end: u64| {
+        tail_segment(&segments, timeline, end, SEGMENT_SIZE).map(|segment| segment.name.clone())
+    };
+    assert_eq!(
+        tail(1, 0x5000000).as_deref(),
+        Some("000000010000000000000004")
+    );
+    assert_eq!(
+        tail(2, 0x5000000).as_deref(),
+        Some("000000020000000000000004")
+    );
+    assert_eq!(
+        tail(1, 0x6000000).as_deref(),
+        Some("000000010000000000000005")
+    );
+    assert_eq!(tail(1, 0x3000000), None);
+    assert_eq!(tail(2, 0x6000000), None);
+}
+
+#[tokio::test]
+async fn segment_hash_is_the_lowercase_hex_sha256_of_the_whole_file() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::TempDir::new().unwrap();
+    let short = dir.path().join("short");
+    std::fs::write(&short, b"abc").unwrap();
+    assert_eq!(
+        segment_hash(&short).await.unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let content: Vec<u8> = (0..300_000u32).flat_map(u32::to_le_bytes).collect();
+    let long = dir.path().join("long");
+    std::fs::write(&long, &content).unwrap();
+    assert_eq!(
+        segment_hash(&long).await.unwrap(),
+        hex::encode(Sha256::digest(&content))
+    );
 }
 
 #[test]

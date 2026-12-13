@@ -4,7 +4,7 @@ use crate::domain::postgres::cluster::pitr::checks::preflight;
 use crate::domain::postgres::cluster::pitr::position::{format_lsn, lineage};
 use crate::domain::postgres::cluster::pitr::spool::{complete_segments, total_bytes};
 use crate::domain::postgres::cluster::pitr::{durable_slot, slots, work_slot, SlotState};
-use crate::domain::postgres::connection;
+use crate::domain::postgres::connection::{self, select_pg_path};
 use crate::services::api::ApiClient;
 use crate::services::api::models::agent::log_stream::{
     LogCursor, LogStreamReport, LogStreamState,
@@ -19,11 +19,14 @@ use crate::tests::init_tracing_for_test;
 use crate::utils::edge_key::EdgeKey;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use testcontainers::ContainerAsync;
+use testcontainers::core::{IntoContainerPort, WaitFor};
+use testcontainers::runners::AsyncRunner;
+use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -36,7 +39,7 @@ const SHIP_SECONDS: u64 = 10;
 
 #[derive(Default)]
 struct Ledger {
-    cursor: Option<(u64, String, Value)>,
+    cursor: Option<(u64, String, Value, Value)>,
     declares: Vec<Value>,
     accepted: Vec<Value>,
     conflicts: usize,
@@ -49,9 +52,9 @@ fn position_of(body: &Value, field: &str) -> u64 {
     body[field].as_str().unwrap().parse().unwrap()
 }
 
-fn cursor_json(cursor: &Option<(u64, String, Value)>) -> Value {
-    cursor.as_ref().map_or(Value::Null, |(position, lineage, covered_until)| {
-        json!({"position": position.to_string(), "lineage": lineage, "coveredUntil": covered_until})
+fn cursor_json(cursor: &Option<(u64, String, Value, Value)>) -> Value {
+    cursor.as_ref().map_or(Value::Null, |(position, lineage, covered_until, tail_hash)| {
+        json!({"position": position.to_string(), "lineage": lineage, "coveredUntil": covered_until, "tailHash": tail_hash})
     })
 }
 
@@ -60,7 +63,7 @@ impl Ledger {
         let start = position_of(&body, "startPosition");
         let acceptable = match &self.cursor {
             None => true,
-            Some((cursor, lineage, _)) => {
+            Some((cursor, lineage, _, _)) => {
                 body["lineage"] != lineage.as_str()
                     || start == *cursor
                     || (start > *cursor && body["gap"] == true)
@@ -93,6 +96,7 @@ impl Ledger {
                 position_of(&declare, "endPosition"),
                 declare["lineage"].as_str().unwrap().to_string(),
                 declare["coveredUntil"].clone(),
+                declare["tailHash"].clone(),
             ));
             self.accepted.push(declare);
         }
@@ -134,13 +138,14 @@ impl Source {
     }
 
     fn cursor(&self) -> Option<LogCursor> {
-        self.ledger.lock().unwrap().cursor.as_ref().map(|(position, lineage, covered_until)| {
-            LogCursor {
+        self.ledger.lock().unwrap().cursor.as_ref().map(
+            |(position, lineage, covered_until, tail_hash)| LogCursor {
                 position: position.to_string(),
                 lineage: lineage.clone(),
                 covered_until: serde_json::from_value(covered_until.clone()).unwrap(),
-            }
-        })
+                tail_hash: serde_json::from_value(tail_hash.clone()).unwrap(),
+            },
+        )
     }
 
     async fn slot(&self, name: &str) -> Option<SlotState> {
@@ -176,7 +181,7 @@ impl Source {
             .unwrap()
             .cursor
             .as_ref()
-            .is_some_and(|(position, _, _)| *position >= lsn)
+            .is_some_and(|(position, _, _, _)| *position >= lsn)
     }
 
     async fn write(&self, rows: u32) {
@@ -374,7 +379,7 @@ async fn stream_ships_contiguous_archives() {
     }
     eventually("two accepted archives", 60, async || source.accepted().len() >= 2).await;
     eventually("the durable slot at the last accepted end", 30, async || {
-        let cursor = source.ledger.lock().unwrap().cursor.clone().map(|(position, _, _)| position);
+        let cursor = source.ledger.lock().unwrap().cursor.clone().map(|(position, _, _, _)| position);
         source.durable_restart().await == cursor
     })
     .await;
@@ -385,6 +390,17 @@ async fn stream_ships_contiguous_archives() {
     assert_contiguous(&declares);
     assert!(declares.iter().all(|archive| !archive["lastCommitAt"].is_null()), "{declares:#?}");
     assert!(declares.iter().all(|archive| archive["gap"] == false));
+    assert!(
+        declares
+            .iter()
+            .all(|archive| archive["tailHash"].as_str().is_some_and(|hash| {
+                hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            })),
+        "{declares:#?}"
+    );
     assert_eq!(source.ledger.lock().unwrap().conflicts, 0);
 }
 
@@ -427,40 +443,218 @@ async fn restart_mid_tick_keeps_contiguity() {
     assert_eq!(source.ledger.lock().unwrap().conflicts, 0);
 }
 
-#[tokio::test]
-async fn accepted_before_crash_advances_slot_first() {
-    let source = source().await;
-    let facts = preflight(&source.cfg).await.unwrap();
-    let lineage = lineage(facts.system_identifier, facts.timeline);
-    let client = connection::connect(&source.cfg).await.unwrap();
-    slots::create_durable(&client, &durable_slot(&source.cfg.generated_id))
+async fn put_durable_slot_back(cfg: &DatabaseConfig) -> tokio_postgres::Client {
+    let client = connection::connect(cfg).await.unwrap();
+    let work = work_slot(&cfg.generated_id);
+    eventually("the work slot released", 30, async || {
+        !slots::state(&client, &work)
+            .await
+            .unwrap()
+            .is_some_and(|slot| slot.active)
+    })
+    .await;
+    slots::drop_if_exists(&client, &work).await.unwrap();
+    slots::drop_if_exists(&client, &durable_slot(&cfg.generated_id))
         .await
         .unwrap();
+    slots::create_durable(&client, &durable_slot(&cfg.generated_id))
+        .await
+        .unwrap();
+    client
+}
+
+async fn durable_restart_on(client: &tokio_postgres::Client, cfg: &DatabaseConfig) -> u64 {
+    slots::state(client, &durable_slot(&cfg.generated_id))
+        .await
+        .unwrap()
+        .and_then(|slot| slot.restart_lsn)
+        .unwrap()
+}
+
+fn spooled_tail(cfg: &DatabaseConfig, end: u64) -> Option<PathBuf> {
+    complete_segments(&spool_of(cfg), SEGMENT_SIZE)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|segment| segment.timeline == 1 && segment.start + SEGMENT_SIZE == end)
+        .map(|segment| segment.path)
+}
+
+#[tokio::test]
+async fn crash_before_advance_rechecks_tail_and_resumes() {
+    let source = source().await;
+    let first = start(&source, &source.cfg, None, ShipLimits::default());
     source.write(100).await;
-    let accepted_end = switch_lsn(&client).await.div_ceil(SEGMENT_SIZE) * SEGMENT_SIZE;
+    eventually("a first archive", 60, async || source.accepted().len() == 1).await;
+    first.stop().await;
+    let cursor = source.cursor().unwrap();
+    let accepted_end: u64 = cursor.position.parse().unwrap();
+    assert!(cursor.tail_hash.is_some(), "{cursor:?}");
+
+    let client = put_durable_slot_back(&source.cfg).await;
+    assert!(durable_restart_on(&client, &source.cfg).await < accepted_end);
     source.write(100).await;
-    assert!(source.durable_restart().await.unwrap() < accepted_end);
-    source.ledger.lock().unwrap().cursor = Some((accepted_end, lineage.clone(), Value::Null));
+
+    let running = start(&source, &source.cfg, Some(cursor), ShipLimits::default());
+    eventually("the receiver", 30, async || source.receiving().await).await;
+    assert!(durable_restart_on(&client, &source.cfg).await < accepted_end);
+    eventually("the tail re-received", 30, async || {
+        spooled_tail(&source.cfg, accepted_end).is_some()
+    })
+    .await;
+
+    eventually("an archive after the cursor", 60, async || {
+        source.accepted().len() == 2
+    })
+    .await;
+    let shipped_end = position_of(&source.accepted()[1], "endPosition");
+    eventually("the durable slot at the new cursor", 30, async || {
+        durable_restart_on(&client, &source.cfg).await == shipped_end
+    })
+    .await;
+    let broke = running.reached(LogStreamState::Broken);
+    running.stop().await;
+    let accepted = source.accepted();
+    assert_eq!(position_of(&accepted[1], "startPosition"), accepted_end);
+    assert_eq!(accepted[1]["gap"], false);
+    assert_eq!(source.declares().len(), 2);
+    assert_eq!(source.ledger.lock().unwrap().conflicts, 0);
+    assert!(!broke);
+}
+
+fn copy_data_directory(cfg: &DatabaseConfig, target: &std::path::Path) {
+    let copied = std::process::Command::new(select_pg_path("18").join("pg_basebackup"))
+        .args(["-w", "-X", "stream", "-c", "fast", "-D"])
+        .arg(target)
+        .args([
+            "-h",
+            &cfg.host,
+            "-p",
+            &cfg.port.to_string(),
+            "-U",
+            &cfg.username,
+        ])
+        .env("PGPASSWORD", &cfg.password)
+        .output()
+        .unwrap();
+    assert!(
+        copied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copied.stderr)
+    );
+}
+
+async fn restore_copy(
+    cfg: &DatabaseConfig,
+    copy: &std::path::Path,
+) -> (ContainerAsync<GenericImage>, DatabaseConfig) {
+    let container = GenericImage::new("postgres", "18")
+        .with_exposed_port(5432.tcp())
+        .with_wait_for(WaitFor::message_on_stderr(
+            "database system is ready to accept connections",
+        ))
+        .with_env_var("PGDATA", "/srv/restored")
+        .with_copy_to("/srv/restored", copy.to_path_buf())
+        .with_cmd([
+            "-c",
+            "fsync=off",
+            "-c",
+            "summarize_wal=on",
+            "-c",
+            "max_slot_wal_keep_size=10GB",
+            "-c",
+            "autovacuum=off",
+        ])
+        .start()
+        .await
+        .unwrap();
+    let restored = DatabaseConfig {
+        host: container.get_host().await.unwrap().to_string(),
+        port: container.get_host_port_ipv4(5432).await.unwrap(),
+        ..cfg.clone()
+    };
+    (container, restored)
+}
+
+#[tokio::test]
+async fn rolled_back_source_with_slot_behind_is_refused() {
+    let source = source().await;
+    let copy = tempfile::TempDir::new().unwrap();
+    copy_data_directory(&source.cfg, copy.path());
+
+    let first = start(&source, &source.cfg, None, ShipLimits::default());
+    for archives in 1..=2 {
+        source.write(100).await;
+        eventually("an archive", 60, async || {
+            source.accepted().len() == archives
+        })
+        .await;
+    }
+    first.stop().await;
+    let cursor = source.cursor().unwrap();
+    let archived: u64 = cursor.position.parse().unwrap();
+    assert!(cursor.tail_hash.is_some(), "{cursor:?}");
+    let declared = source.declares().len();
+
+    let (_restored, restored_cfg) = restore_copy(&source.cfg, copy.path()).await;
+    let client = put_durable_slot_back(&restored_cfg).await;
+    assert!(durable_restart_on(&client, &restored_cfg).await < archived);
+    let mut written = 0;
+    while written <= archived {
+        execute(
+            &restored_cfg,
+            "INSERT INTO marks (payload) SELECT repeat('y', 1000) FROM generate_series(1, 5000)",
+        )
+        .await;
+        let text: String = client
+            .query_one("SELECT pg_current_wal_lsn()::text", &[])
+            .await
+            .unwrap()
+            .get(0);
+        written = crate::domain::postgres::cluster::pitr::position::parse_lsn(&text).unwrap();
+    }
 
     let running = start(
         &source,
-        &source.cfg,
-        Some(LogCursor { position: accepted_end.to_string(), lineage, covered_until: None }),
+        &restored_cfg,
+        Some(cursor.clone()),
         ShipLimits::default(),
     );
-    eventually("the receiver", 30, async || source.receiving().await).await;
-    assert_eq!(source.durable_restart().await, Some(accepted_end));
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let spooled = complete_segments(&spool_of(&source.cfg), SEGMENT_SIZE).unwrap();
-    assert!(spooled.iter().all(|segment| segment.start >= accepted_end), "{spooled:#?}");
-
-    eventually("an accepted archive", 60, async || source.accepted().len() == 1).await;
+    eventually("a broken stream", 60, async || {
+        running.report().state == LogStreamState::Broken
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(SHIP_SECONDS + 2)).await;
+    let report = running.report();
     running.stop().await;
-    let accepted = source.accepted();
-    assert_eq!(position_of(&accepted[0], "startPosition"), accepted_end);
-    assert_eq!(accepted[0]["gap"], false);
-    assert_eq!(source.declares().len(), 1);
-    assert_eq!(source.ledger.lock().unwrap().conflicts, 0);
+
+    assert_eq!(
+        report.error.as_deref(),
+        Some(
+            format!(
+                "The server's WAL before {} differs from the archived WAL: the source was restored or rolled back. Turn point-in-time recovery off and on again, then take a new full backup.",
+                format_lsn(archived)
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(report.state, LogStreamState::Broken);
+    assert_eq!(
+        source.declares().len(),
+        declared,
+        "{:#?}",
+        source.declares()
+    );
+    let tail =
+        spooled_tail(&restored_cfg, archived).expect("the re-received tail left in the spool");
+    let tail_hash = hex::encode(Sha256::digest(std::fs::read(tail).unwrap()));
+    assert_ne!(Some(tail_hash), cursor.tail_hash);
+    assert!(durable_restart_on(&client, &restored_cfg).await < archived);
+    assert!(
+        !slots::state(&client, &work_slot(&restored_cfg.generated_id))
+            .await
+            .unwrap()
+            .is_some_and(|slot| slot.active)
+    );
 }
 
 #[tokio::test]
@@ -716,7 +910,7 @@ async fn cursor_ahead_of_server_is_refused() {
     let facts = preflight(&source.cfg).await.unwrap();
     let lineage = lineage(facts.system_identifier, facts.timeline);
     let ahead = (source.current_lsn().await.div_ceil(SEGMENT_SIZE) + 4) * SEGMENT_SIZE;
-    source.ledger.lock().unwrap().cursor = Some((ahead, lineage.clone(), Value::Null));
+    source.ledger.lock().unwrap().cursor = Some((ahead, lineage.clone(), Value::Null, Value::Null));
     let spool = spool_of(&source.cfg);
     std::fs::create_dir_all(&spool).unwrap();
     let spooled = spool.join(format!("{:08X}0000000000000001", facts.timeline));
@@ -725,7 +919,7 @@ async fn cursor_ahead_of_server_is_refused() {
     let running = start(
         &source,
         &source.cfg,
-        Some(LogCursor { position: ahead.to_string(), lineage, covered_until: None }),
+        Some(LogCursor { position: ahead.to_string(), lineage, covered_until: None, tail_hash: None }),
         ShipLimits::default(),
     );
     source.write(100).await;
@@ -1039,6 +1233,7 @@ async fn receiver_exit_during_a_rejected_ship_keeps_the_dashboard_cursor() {
         ahead,
         lineage(facts.system_identifier, facts.timeline),
         Value::Null,
+        Value::Null,
     ));
     source.write(100).await;
     eventually("a rejected declare", 60, async || source.ledger.lock().unwrap().conflicts == 1).await;
@@ -1053,7 +1248,6 @@ async fn receiver_exit_during_a_rejected_ship_keeps_the_dashboard_cursor() {
 #[tokio::test]
 async fn a_paused_ship_does_not_switch_wal() {
     use crate::domain::postgres::cluster::pitr::position::segment_start;
-    use crate::domain::postgres::connection::select_pg_path;
     use crate::services::log_stream::ship::{ShipOutcome, once};
     let source = source().await;
     let facts = preflight(&source.cfg).await.unwrap();

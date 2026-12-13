@@ -1,8 +1,11 @@
 use super::position::parse_segment_file_name;
 use anyhow::Result;
-use std::fs;
-use std::io::ErrorKind;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+
+const HASH_CHUNK: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
@@ -72,6 +75,33 @@ pub fn contiguous_run(
         run.push(segment.clone());
     }
     run
+}
+
+pub fn tail_segment(
+    segments: &[Segment],
+    timeline: u32,
+    end: u64,
+    segment_size: u64,
+) -> Option<&Segment> {
+    segments
+        .iter()
+        .find(|segment| segment.timeline == timeline && segment.start + segment_size == end)
+}
+
+pub async fn segment_hash(path: &Path) -> Result<String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        let mut file = File::open(&path)?;
+        let mut hasher = Sha256::new();
+        let mut chunk = vec![0; HASH_CHUNK];
+        loop {
+            match file.read(&mut chunk)? {
+                0 => return Ok(hex::encode(hasher.finalize())),
+                read => hasher.update(&chunk[..read]),
+            }
+        }
+    })
+    .await?
 }
 
 pub fn total_bytes(segments: &[Segment]) -> u64 {

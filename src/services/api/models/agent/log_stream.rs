@@ -18,6 +18,8 @@ pub struct LogCursor {
     pub lineage: String,
     #[serde(default, rename = "coveredUntil")]
     pub covered_until: Option<DateTime<Utc>>,
+    #[serde(default, rename = "tailHash")]
+    pub tail_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -81,6 +83,8 @@ pub struct LogArchiveDeclare {
     #[serde(rename = "lastCommitAt")]
     pub last_commit_at: Option<DateTime<Utc>>,
     pub gap: bool,
+    #[serde(rename = "tailHash")]
+    pub tail_hash: String,
     pub meta: serde_json::Value,
 }
 
