@@ -17,6 +17,7 @@ const DATABASE_NOT_FOUND: [&str; 2] = ["SQL30061N", "SQL1013N"];
 const DATABASE_IN_USE_ATTEMPTS: u32 = 10;
 
 pub(crate) const DEFAULT_REMOTE_PORT: u16 = 50000;
+const CONNECT_TIMEOUT_SECONDS: u32 = 15;
 const HOST_CHARACTERS: &str = "._:-";
 const FOLDER_CHARACTERS: &str = "_./\\:-";
 
@@ -170,7 +171,7 @@ impl Db2Instance {
         };
         let (name, host, port, database) = (&remote.name, &remote.host, remote.port, &self.database);
         format!(
-            "db2 catalog tcpip node {name} remote {host} server {port} > /dev/null 2>&1\ndb2 catalog db {database} as {name} at node {name} > /dev/null 2>&1\ndb2 terminate > /dev/null 2>&1\n"
+            "export DB2TCP_CLIENT_CONTIMEOUT={CONNECT_TIMEOUT_SECONDS}\ndb2 catalog tcpip node {name} remote {host} server {port} > /dev/null 2>&1\ndb2 catalog db {database} as {name} at node {name} > /dev/null 2>&1\ndb2 terminate > /dev/null 2>&1\n"
         )
     }
 

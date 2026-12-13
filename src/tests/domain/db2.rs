@@ -185,6 +185,7 @@ fn remote_instance_catalogs_the_server_and_maps_paths() {
     assert_eq!(remote.port, 50000);
     assert_eq!(instance.alias(), remote.name);
     let script = instance.catalog_script();
+    assert!(script.contains("export DB2TCP_CLIENT_CONTIMEOUT=15"));
     assert!(script.contains(&format!(
         "db2 catalog tcpip node {} remote db-db2 server 50000",
         remote.name
