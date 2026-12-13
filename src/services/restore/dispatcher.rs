@@ -30,12 +30,13 @@ impl RestoreService {
 
         if db.data.restore.engine.as_deref() == Some("physical") {
             let files = db.data.restore.files.clone();
+            let logs = db.data.restore.logs.clone();
             let service = Self {
                 ctx: self.ctx.clone(),
             };
             let db_cfg = cfg.clone();
             tokio::spawn(async move {
-                if let Err(error) = service.execute_physical_restore(db_cfg, files).await {
+                if let Err(error) = service.execute_physical_restore(db_cfg, files, logs).await {
                     error!("Physical restore failed: {error}");
                 }
             });

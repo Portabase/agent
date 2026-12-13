@@ -4,15 +4,17 @@ use super::service::BackupService;
 use crate::domain::db2::chain;
 use crate::domain::postgres::cluster::physical::decision::{Decision, decide};
 use crate::domain::postgres::cluster::physical::{backup, checks, manifest};
-use crate::services::api::endpoints::agent::backup::PhysicalOutcome;
+use crate::domain::postgres::cluster::pitr::position::lineage;
+use crate::domain::postgres::connection::connect;
+use crate::services::api::endpoints::agent::backup::{LogBase, PhysicalOutcome};
 use crate::services::api::models::agent::backup::BackupResponse;
 use crate::services::api::models::agent::status::DatabaseStorage;
-use crate::services::config::{DatabaseConfig, DbType, full_every_days};
+use crate::services::config::{DatabaseConfig, DbType, full_every_days, pitr_enabled};
 use crate::utils::common::BackupMethod;
 use crate::utils::compress::compress_to_tar_gz_large;
 use crate::utils::locks::{DbOpLock, FileLock};
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -84,7 +86,7 @@ impl BackupService {
         Ok(())
     }
 
-    async fn take_physical_backup(
+    pub(crate) async fn take_physical_backup(
         &self,
         db_cfg: &DatabaseConfig,
         generated_id: &str,
@@ -117,14 +119,30 @@ impl BackupService {
 
         let work_dir = TempDir::new()?;
         FileLock::acquire(generated_id, DbOpLock::Backup.as_str()).await?;
-        let physical_backup = backup::run(db_cfg, &facts, decision, work_dir.path(), logger).await;
+        let physical_backup =
+            backup::run(db_cfg, &facts, decision, work_dir.path(), Arc::clone(&logger)).await;
         if let Err(error) = FileLock::release(generated_id).await {
             tracing::warn!("Failed to release the backup lock: {error}");
         }
         let physical_backup = physical_backup?;
+        let log_base = if pitr_enabled(db_cfg) {
+            match read_log_base(db_cfg, &facts, &physical_backup.manifest).await {
+                Ok(log_base) => Some(log_base),
+                Err(error) => {
+                    logger.log(
+                        "warn",
+                        format!("Could not record the WAL range of this base backup: {error:#}"),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let physical = PhysicalOutcome {
             parent_backup_id: physical_backup.parent_backup_id.clone(),
             manifest: manifest::encode(&physical_backup.manifest)?,
+            log_base,
         };
         Ok((physical_backup.bundle, physical, work_dir))
     }
@@ -156,7 +174,27 @@ impl BackupService {
         let physical = PhysicalOutcome {
             parent_backup_id: chain_backup.parent_backup_id,
             manifest: manifest::encode(&chain_backup.manifest)?,
+            log_base: None,
         };
         Ok((bundle, physical, work_dir))
     }
+}
+
+async fn read_log_base(
+    db_cfg: &DatabaseConfig,
+    facts: &checks::ServerFacts,
+    raw_manifest: &[u8],
+) -> Result<LogBase> {
+    let (timeline, start, end) = manifest::wal_range(raw_manifest)?;
+    let system_identifier = manifest::system_identifier(raw_manifest)
+        .or(facts.system_identifier)
+        .ok_or_else(|| anyhow::anyhow!("the system identifier is unknown"))?;
+    let client = connect(db_cfg).await?;
+    let consistent_at: std::time::SystemTime = client.query_one("SELECT now()", &[]).await?.try_get(0)?;
+    Ok(LogBase {
+        lineage: lineage(system_identifier, timeline),
+        start_position: start.to_string(),
+        end_position: end.to_string(),
+        consistent_at: DateTime::<Utc>::from(consistent_at),
+    })
 }

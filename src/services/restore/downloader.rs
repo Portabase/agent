@@ -51,7 +51,11 @@ impl RestoreService {
 
         let client = Client::new();
 
-        let response = client.get(file_url).send().await?;
+        let response = client
+            .get(file_url)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let status = response.status();
 
         if !status.is_success() {
@@ -102,7 +106,7 @@ impl RestoreService {
         let mut next_pct: u64 = 10;
 
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
+            let chunk = chunk.map_err(reqwest::Error::without_url)?;
             file.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
 

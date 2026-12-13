@@ -5,6 +5,7 @@ use crate::services::backup::BackupService;
 use crate::services::config::{ConfigService, DatabaseConfig};
 use crate::services::cron::CronService;
 use crate::services::dashboard_config::{collect_configs, load_cache, local_only_ids, merge, persist_cache};
+use crate::services::log_stream::LogStreamService;
 use crate::services::restore::RestoreService;
 use crate::services::status::StatusService;
 use crate::settings::CONFIG;
@@ -21,6 +22,7 @@ pub struct Agent {
     cron_service: CronService,
     backup_service: BackupService,
     restore_service: RestoreService,
+    log_stream_service: LogStreamService,
     dashboard_cache: Vec<DatabaseConfig>,
     cache_path: PathBuf,
 }
@@ -33,6 +35,7 @@ impl Agent {
 
         let backup_service = BackupService::new(ctx.clone());
         let restore_service = RestoreService::new(ctx.clone());
+        let log_stream_service = LogStreamService::new(ctx.clone());
 
         let cache_path = PathBuf::from(&CONFIG.data_path).join("dashboard_databases.json");
         let dashboard_cache = load_cache(&cache_path);
@@ -44,6 +47,7 @@ impl Agent {
             cron_service,
             backup_service,
             restore_service,
+            log_stream_service,
             dashboard_cache,
             cache_path,
         }
@@ -54,7 +58,10 @@ impl Agent {
         let local_ids = local_only_ids(&local.databases, &self.dashboard_cache);
 
         let merged_in = merge(&local.databases, &self.dashboard_cache);
-        let ping_result = self.status_service.ping(&merged_in.databases, &local_ids).await?;
+        let ping_result = self
+            .status_service
+            .ping(&merged_in.databases, &local_ids, &self.log_stream_service.reports())
+            .await?;
 
         self.dashboard_cache = collect_configs(&ping_result);
         if let Err(e) = persist_cache(&self.cache_path, &self.dashboard_cache) {
@@ -101,6 +108,8 @@ impl Agent {
                 let _ = self.restore_service.dispatch(db, &merged).await;
             }
         }
+
+        self.log_stream_service.reconcile(&ping_result.databases, &merged);
 
         Ok(())
     }

@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::services::api::models::agent::log_stream::{LogStreamInfo, RestoreLogs};
 use crate::services::config::DatabaseConfig;
 use crate::utils::deserializer::{deserialize_snake_case, string_or_number_to_string};
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,8 @@ pub struct DatabaseStatus {
 pub struct DatabaseData {
     pub backup: BackupInfo,
     pub restore: RestoreInfo,
+    #[serde(default, rename = "logStream")]
+    pub log_stream: Option<LogStreamInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,4 +108,6 @@ pub struct RestoreInfo {
     pub key_ciphertext: Option<String>,
     #[serde(skip)]
     pub key_b64: Option<String>,
+    #[serde(default)]
+    pub logs: Option<RestoreLogs>,
 }

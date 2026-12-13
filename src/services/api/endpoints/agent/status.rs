@@ -1,5 +1,6 @@
 use crate::services::api::models::agent;
 use crate::services::api::{ApiClient, ApiError};
+use agent::log_stream::LogStreamReport;
 use agent::status::PingResult;
 use anyhow::Result;
 use reqwest::Method;
@@ -15,6 +16,10 @@ pub struct DatabasePayload<'a> {
     pub ping_status: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub method: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pitr: Option<bool>,
+    #[serde(rename = "logStream", skip_serializing_if = "Option::is_none")]
+    pub log_stream: Option<LogStreamReport>,
 }
 
 #[derive(Serialize)]

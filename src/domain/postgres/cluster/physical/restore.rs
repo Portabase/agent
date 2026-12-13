@@ -35,6 +35,18 @@ pub async fn rebuild(
     generated_id: &str,
     logger: Arc<JobLogger>,
 ) -> Result<RestoredCluster> {
+    let restored =
+        rebuild_data_dir(bundles, restore_root, generated_id, Arc::clone(&logger)).await?;
+    log_start_commands(&restored, &logger);
+    Ok(restored)
+}
+
+pub async fn rebuild_data_dir(
+    bundles: &[PathBuf],
+    restore_root: &Path,
+    generated_id: &str,
+    logger: Arc<JobLogger>,
+) -> Result<RestoredCluster> {
     if bundles.is_empty() {
         bail!("no backup to restore");
     }
@@ -125,8 +137,20 @@ fn combine(
             data_dir.display()
         ),
     );
-    logger.log("info", start_commands(&data_dir, major).join("\n"));
-    for missing in missing_config_files(&data_dir) {
+
+    Ok(RestoredCluster {
+        data_dir,
+        major,
+        size,
+    })
+}
+
+pub fn log_start_commands(restored: &RestoredCluster, logger: &JobLogger) {
+    logger.log(
+        "info",
+        start_commands(&restored.data_dir, restored.major).join("\n"),
+    );
+    for missing in missing_config_files(&restored.data_dir) {
         logger.log(
             "warn",
             format!(
@@ -134,10 +158,4 @@ fn combine(
             ),
         );
     }
-
-    Ok(RestoredCluster {
-        data_dir,
-        major,
-        size,
-    })
 }

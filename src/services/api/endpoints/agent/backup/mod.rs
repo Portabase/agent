@@ -4,6 +4,7 @@ use crate::services::api::models::agent::backup::BackupResponse;
 use crate::services::api::{ApiClient, ApiError};
 use crate::services::backup::logger::JobLogEntry;
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use reqwest::Method;
 use serde::Serialize;
 
@@ -29,12 +30,24 @@ pub struct BackupUpdateRequest {
     pub parent_backup_id: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest: Option<String>,
+    #[serde(rename = "logBase", skip_serializing_if = "Option::is_none")]
+    pub log_base: Option<LogBase>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogBase {
+    pub lineage: String,
+    pub start_position: String,
+    pub end_position: String,
+    pub consistent_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
 pub struct PhysicalOutcome {
     pub parent_backup_id: Option<String>,
     pub manifest: String,
+    pub log_base: Option<LogBase>,
 }
 
 impl BackupUpdateRequest {
@@ -56,6 +69,7 @@ impl BackupUpdateRequest {
             duration_ms,
             parent_backup_id: physical.map(|outcome| outcome.parent_backup_id.clone()),
             manifest: physical.map(|outcome| outcome.manifest.clone()),
+            log_base: physical.and_then(|outcome| outcome.log_base.clone()),
         }
     }
 }

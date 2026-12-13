@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::services::api::endpoints::agent::backup::{BackupUpdateRequest, PhysicalOutcome};
+use crate::services::api::endpoints::agent::backup::{BackupUpdateRequest, LogBase, PhysicalOutcome};
 use crate::services::api::models::agent::backup::{BackupResponse, BackupUploadResponse};
 use crate::services::api::models::agent::restore::ResultRestoreResponse;
 use crate::services::api::models::agent::status::{DatabaseStatus, PingResult, RestoreInfo};
@@ -295,7 +295,7 @@ fn resolve_restore_storage_rejects_a_bad_ciphertext() {
     assert!(status.data.restore.storage.is_none());
 }
 
-fn encrypt_json_gcm(plaintext: &[u8], master_key_b64: &str) -> String {
+pub(crate) fn encrypt_json_gcm(plaintext: &[u8], master_key_b64: &str) -> String {
     use aes_gcm::aead::{Aead, KeyInit};
     use aes_gcm::{Aes256Gcm, Key, Nonce};
     use base64::{engine::general_purpose, Engine};
@@ -320,11 +320,53 @@ fn ping_payload_sends_method_only_when_set() {
         generated_id: "g",
         ping_status: true,
         method,
+        pitr: None,
+        log_stream: None,
     };
     let with = serde_json::to_value(payload(Some("sync"))).unwrap();
     assert_eq!(with["method"], "sync");
     let without = serde_json::to_value(payload(None)).unwrap();
     assert!(without.get("method").is_none(), "{without}");
+}
+
+#[test]
+fn ping_payload_reports_pitr_for_local_cluster_only() {
+    use crate::services::api::endpoints::status::DatabasePayload;
+    use crate::services::config::{build_config, InputDatabaseConfig};
+    use crate::services::dashboard_config::local_only_ids;
+    use crate::services::status::payload_pitr;
+    let build = |db_type: &str| {
+        let json = format!(
+            r#"{{ "name": "x", "type": "{db_type}", "username": "u", "password": "p", "port": 5432, "host": "h", "database": "d",
+                   "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681",
+                   "options": {{ "method": "physical", "pitr": true }} }}"#
+        );
+        build_config(serde_json::from_str::<InputDatabaseConfig>(&json).unwrap())
+    };
+    let cluster = build("postgresql-cluster").unwrap();
+    let local_ids = local_only_ids(&[cluster.clone()], &[]);
+    assert_eq!(payload_pitr(&cluster, &local_ids), Some(true));
+    assert_eq!(payload_pitr(&cluster, &Default::default()), None);
+    let mysql = build_config(
+        serde_json::from_str::<InputDatabaseConfig>(
+            r#"{ "name": "m", "type": "mysql", "username": "u", "password": "p", "port": 3306, "host": "h", "database": "d",
+                 "generated_id": "26678159-ff7e-4c97-8c83-0adeff214681" }"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload_pitr(&mysql, &local_only_ids(&[mysql.clone()], &[])), None);
+    let payload = |pitr: Option<bool>| DatabasePayload {
+        name: "x",
+        dbms: "postgresql-cluster",
+        generated_id: "g",
+        ping_status: true,
+        method: None,
+        pitr,
+        log_stream: None,
+    };
+    assert_eq!(serde_json::to_value(payload(Some(true))).unwrap()["pitr"], true);
+    assert!(serde_json::to_value(payload(None)).unwrap().get("pitr").is_none());
 }
 
 #[test]
@@ -424,11 +466,34 @@ fn physical_update_request_serializes_null_parent_for_full() {
     let outcome = PhysicalOutcome {
         parent_backup_id: None,
         manifest: "abc".to_string(),
+        log_base: None,
     };
     let body = update_request(Some(&outcome));
 
     assert!(body.get("parentBackupId").unwrap().is_null());
     assert_eq!(body["manifest"], "abc");
+}
+
+#[test]
+fn backup_update_serializes_log_base() {
+    let mut outcome = PhysicalOutcome {
+        parent_backup_id: None,
+        manifest: "abc".to_string(),
+        log_base: Some(LogBase {
+            lineage: "1:1".to_string(),
+            start_position: "33554472".to_string(),
+            end_position: "33554688".to_string(),
+            consistent_at: chrono::Utc::now(),
+        }),
+    };
+    let body = update_request(Some(&outcome));
+    assert_eq!(body["logBase"]["startPosition"], "33554472");
+    assert_eq!(body["logBase"]["endPosition"], "33554688");
+    assert_eq!(body["logBase"]["lineage"], "1:1");
+    assert!(body["logBase"]["consistentAt"].is_string());
+
+    outcome.log_base = None;
+    assert!(update_request(Some(&outcome)).get("logBase").is_none());
 }
 
 #[test]
@@ -503,4 +568,62 @@ fn resolve_restore_keys_decrypts_archive_and_chain_keys() {
     assert_eq!(status.data.restore.key_b64.as_deref(), Some("QQ=="));
     assert_eq!(status.data.restore.files[0].key_b64.as_deref(), Some("Qg=="));
     assert_eq!(status.data.restore.files[1].key_b64, None);
+}
+
+#[test]
+fn log_stream_info_deserializes() {
+    use crate::services::api::models::agent::log_stream::LogStreamAction;
+    let status: DatabaseStatus = serde_json::from_value(json!({
+        "dbms": "postgresql-cluster",
+        "generatedId": "16678159-ff7e-4c97-8c83-0adeff214681",
+        "encrypt": false,
+        "data": {
+            "backup": { "action": false, "cron": null },
+            "restore": { "action": false, "logs": { "restorationId": "r1", "count": 3, "targetAt": "2026-12-11T10:00:00Z" } },
+            "logStream": { "action": "stream", "cursor": { "position": "18446744073709551615", "lineage": "7301:1" } }
+        }
+    }))
+    .unwrap();
+    let info = status.data.log_stream.unwrap();
+    assert_eq!(info.action, LogStreamAction::Stream);
+    let cursor = info.cursor.unwrap();
+    assert_eq!(cursor.position, "18446744073709551615");
+    assert!(cursor.covered_until.is_none());
+    assert!(cursor.tail_hash.is_none());
+
+    let covered: crate::services::api::models::agent::log_stream::LogCursor = serde_json::from_value(json!({
+        "position": "100", "lineage": "7301:1", "coveredUntil": "2026-12-11T10:00:00.123456Z", "tailHash": "ab".repeat(32)
+    }))
+    .unwrap();
+    assert_eq!(covered.covered_until.unwrap().to_rfc3339(), "2026-12-11T10:00:00.123456+00:00");
+    assert_eq!(covered.tail_hash, Some("ab".repeat(32)));
+    let logs = status.data.restore.logs.unwrap();
+    assert_eq!((logs.count, logs.encryption_required), (3, false));
+    assert!(logs.target_at.is_some());
+
+    let without: DatabaseStatus = serde_json::from_value(json!({
+        "dbms": "files",
+        "generatedId": "g",
+        "encrypt": false,
+        "data": { "backup": { "action": false, "cron": null }, "restore": { "action": false } }
+    }))
+    .unwrap();
+    assert!(without.data.log_stream.is_none());
+    assert!(without.data.restore.logs.is_none());
+}
+
+#[test]
+fn log_stream_report_serializes() {
+    use crate::services::api::models::agent::log_stream::{LogStreamReport, LogStreamState};
+    let report = LogStreamReport {
+        state: LogStreamState::Streaming,
+        position: Some("100".into()),
+        lineage: Some("7301:1".into()),
+        error: None,
+        gap: None,
+    };
+    assert_eq!(
+        serde_json::to_value(report).unwrap(),
+        json!({"state": "streaming", "position": "100", "lineage": "7301:1"})
+    );
 }
