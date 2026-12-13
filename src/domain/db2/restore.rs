@@ -31,6 +31,9 @@ fn describe<'a>(cfg: &DatabaseConfig, path: &'a Path) -> Result<Image<'a>> {
         .file_name()
         .and_then(|name| name.to_str())
         .context("Restore file has no name")?;
+    for part in file_name.split('.') {
+        identifier(part, "backup image name part", &cfg.name)?;
+    }
     Ok(Image {
         directory: path.parent().context("Restore file has no folder")?,
         timestamp: image_timestamp(file_name)?,
@@ -120,7 +123,7 @@ fn restore_from(
                 .last()
                 .context("No Db2 backup image to restore")?;
             let target_header = instance.run_db2_command_checked(
-                &format!("db2ckbkp -h {}", target_path.display()),
+                &format!("db2ckbkp -h {}", instance.path_arg(target_path)?),
                 logger,
             )?;
             if image_includes_logs(&target_header) {

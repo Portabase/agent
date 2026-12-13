@@ -646,3 +646,25 @@ async fn a_db2_source_with_bad_settings_is_unreachable_without_failing_the_statu
         .insert("bak_agent_path".into(), serde_json::json!("/mnt/my share"));
     assert!(!crate::services::status::reachable(&config).await);
 }
+
+#[tokio::test]
+async fn restore_refuses_image_names_with_shell_characters() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let image = directory
+        .path()
+        .join("TESTDB.0.db2$(true)inst.DBPART000.20261213105550.001");
+    let error = crate::domain::db2::restore::run(
+        base_config("TESTDB"),
+        image,
+        Arc::new(JobLogger::new()),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("backup image"), "{error:#}");
+}
+
+#[test]
+fn quoted_paths_refuse_single_quotes() {
+    let instance = Db2Instance::new(&base_config("TESTDB")).unwrap();
+    assert!(instance.path_arg(Path::new("/tmp/x'$(id)'y")).is_err());
+}

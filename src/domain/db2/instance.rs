@@ -192,6 +192,9 @@ impl Db2Instance {
     }
 
     pub(crate) fn path_arg(&self, agent_path: &Path) -> Result<String> {
+        if agent_path.to_string_lossy().contains('\'') {
+            bail!("{} contains a quote, which Db2 commands cannot take", agent_path.display());
+        }
         let Some(remote) = &self.remote else {
             return Ok(format!("'{}'", agent_path.display()));
         };
