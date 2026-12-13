@@ -228,6 +228,7 @@ services:
   db-db2:
     container_name: db-db2
     image: icr.io/db2_community/db2:12.1.0.0
+    platform: linux/amd64
     privileged: true
     ports:
       - "50010:50000"
@@ -240,6 +241,17 @@ services:
       ENABLE_ORACLE_COMPATIBILITY: "false"
     volumes:
       - db2-data:/database
+      - db2-shared:/shared
+    networks:
+      - portabase
+
+  db-db2-client:
+    container_name: db-db2-client
+    image: icr.io/db2_community/db2:12.1.0.0
+    platform: linux/amd64
+    entrypoint: ["sh", "-c", "id db2inst1 > /dev/null 2>&1 || (groupadd -f db2iadm1 && useradd -m -g db2iadm1 db2inst1 && /opt/ibm/db2/V12.1/instance/db2icrt -s client db2inst1); exec sleep infinity"]
+    volumes:
+      - db2-shared:/agent-shared
     networks:
       - portabase
 
@@ -272,6 +284,7 @@ volumes:
   firebird-data:
   mssql-data:
   db2-data:
+  db2-shared:
   supabase-data:
 
 networks:

@@ -12,7 +12,7 @@ use crate::services::api::models::agent::backup::ParentOffer;
 use crate::services::backup::logger::JobLogger;
 use crate::services::config::{DatabaseConfig, DbType};
 use chrono::{Duration, Utc};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[test]
@@ -104,7 +104,38 @@ fn db2_config(database: &str) -> DatabaseConfig {
         config.username = "db2inst1".to_string();
         config.password = password;
     }
+    if let Ok(host) = std::env::var("DB2_TEST_HOST") {
+        config.host = host;
+        for (option, variable) in [
+            ("bak_server_path", "DB2_TEST_SERVER_PATH"),
+            ("bak_agent_path", "DB2_TEST_AGENT_PATH"),
+        ] {
+            config.options.insert(
+                option.into(),
+                serde_json::json!(std::env::var(variable).unwrap_or_default()),
+            );
+        }
+    }
     config
+}
+
+fn run_db2(database: &str, script: impl Fn(&Db2Instance) -> String) -> String {
+    let instance = Db2Instance::new(&db2_config(database)).unwrap();
+    instance.run_shell(&script(&instance)).unwrap().1
+}
+
+async fn raw_image(image: PathBuf) -> PathBuf {
+    if !image.to_string_lossy().ends_with(".tar.gz") {
+        return image;
+    }
+    let unpacked = image.with_extension("unpacked");
+    std::fs::create_dir_all(&unpacked).unwrap();
+    crate::utils::compress::decompress_large_tar_gz(&image, &unpacked)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|path| path.to_string_lossy().ends_with(".001"))
+        .unwrap()
 }
 
 fn remote_config(host: &str) -> DatabaseConfig {
@@ -221,16 +252,13 @@ fn remote_settings_are_checked() {
 }
 
 fn run_sql(database: &str, statement: &str) -> String {
-    let output = std::process::Command::new("su")
-        .args([
-            "-",
-            "db2inst1",
-            "-c",
-            &format!("db2 connect to {database} > /dev/null && db2 -x \"{statement}\"; db2 terminate > /dev/null"),
-        ])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
+    run_db2(database, |instance| {
+        format!(
+            "db2 connect to {}{} > /dev/null && db2 -x \"{statement}\"",
+            instance.alias(),
+            instance.credentials_clause()
+        )
+    })
 }
 
 #[tokio::test]
@@ -270,10 +298,13 @@ async fn db2_backup_restores_into_the_same_and_another_database() {
     let source_database = DatabaseFactory::create_for_backup(db2_config(&database)).await;
     assert!(source_database.ping().await.unwrap());
     let backup_directory = tempfile::TempDir::new().unwrap();
-    let image = source_database
-        .backup(backup_directory.path(), Arc::new(JobLogger::new()))
-        .await
-        .unwrap();
+    let image = raw_image(
+        source_database
+            .backup(backup_directory.path(), Arc::new(JobLogger::new()))
+            .await
+            .unwrap(),
+    )
+    .await;
     assert!(image.to_string_lossy().ends_with(".001"));
 
     run_sql(&database, "delete from portabase_probe where id > 1");
@@ -476,7 +507,7 @@ async fn take_chain_backup(
             false,
         )
     });
-    let backup = chain::take(
+    let mut backup = chain::take(
         db2_config(database),
         offer,
         7,
@@ -485,6 +516,7 @@ async fn take_chain_backup(
     )
     .await
     .unwrap();
+    backup.image = raw_image(backup.image).await;
     (directory, backup)
 }
 
@@ -499,15 +531,13 @@ async fn db2_incremental_chain_restores_any_backup_of_the_chain() {
     let Ok(database) = std::env::var("DB2_TEST_DATABASE") else {
         return;
     };
-    std::process::Command::new("su")
-        .args([
-            "-",
-            "db2inst1",
-            "-c",
-            &format!("db2 update db cfg for {database} using TRACKMOD YES"),
-        ])
-        .output()
-        .unwrap();
+    run_db2(&database, |instance| {
+        format!(
+            "{}db2 update db cfg for {} using TRACKMOD YES",
+            instance.attach_clause(),
+            instance.alias()
+        )
+    });
     run_sql(&database, "drop table portabase_chain");
     run_sql(&database, "create table portabase_chain (id int)");
     run_sql(&database, "insert into portabase_chain values (1)");
@@ -581,10 +611,23 @@ async fn db2_incremental_chain_restores_any_backup_of_the_chain() {
     let (_next_directory, next_delta) =
         take_chain_backup(&database, Some(("restart-id", &after_restore))).await;
     assert_eq!(manifest_kind(&next_delta), "delta");
-    std::process::Command::new("su")
-        .args(["-", "db2inst1", "-c", &format!("rm -rf /tmp/outside && mkdir /tmp/outside && (db2 backup db {database} online to /tmp/outside compress include logs without prompting || (db2 force application all; db2 deactivate db {database}; db2 backup db {database} to /tmp/outside compress without prompting))")])
-        .output()
-        .unwrap();
+    run_db2(&database, |instance| {
+        let outside = instance.work_dir(Path::new("/tmp")).with_file_name("outside");
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        let (alias, credentials, attach) = (
+            instance.alias(),
+            instance.credentials_clause(),
+            instance.attach_clause(),
+        );
+        let target = instance.path_arg(&outside).unwrap();
+        format!("db2 backup db {alias}{credentials} online to {target} compress include logs without prompting || ({attach}db2 force application all; db2 deactivate db {alias}{credentials}; db2 backup db {alias}{credentials} to {target} compress without prompting)")
+    });
     let (_outside_directory, after_outside_backup) =
         take_chain_backup(&database, Some(("next-delta-id", &next_delta))).await;
     assert_eq!(
