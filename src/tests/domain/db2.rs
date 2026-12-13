@@ -38,6 +38,14 @@ fn image_timestamp_comes_from_the_backup_file_name() {
 }
 
 #[test]
+fn image_timestamp_reads_packed_remote_images() {
+    assert_eq!(
+        image_timestamp("PB1A2B3C.0.db2inst1.DBPART000.20261213105550.001.tar.gz").unwrap(),
+        "20261213105550"
+    );
+}
+
+#[test]
 fn image_header_tells_whether_logs_are_included() {
     assert!(image_includes_logs(
         "\tBackup Mode -- 1 (Online)\n\tIncludes Logs                  -- 1 (Yes)\n"

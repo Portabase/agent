@@ -44,6 +44,8 @@ pub(crate) fn catalog_name(generated_id: &str, host: &str, port: u16, database: 
 
 pub(crate) fn image_timestamp(image_file_name: &str) -> Result<&str> {
     image_file_name
+        .strip_suffix(".tar.gz")
+        .unwrap_or(image_file_name)
         .rsplit('.')
         .nth(1)
         .filter(|timestamp| timestamp.len() == 14 && timestamp.chars().all(|character| character.is_ascii_digit()))
@@ -343,6 +345,16 @@ impl Db2Instance {
             );
         }
         Ok(())
+    }
+}
+
+pub(crate) fn remove_work_dir(path: &Path, logger: &JobLogger) {
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => logger.log(
+            "warn",
+            format!("Could not remove {}, the next job empties it: {error}", path.display()),
+        ),
+        _ => {}
     }
 }
 
