@@ -9,7 +9,7 @@ pub async fn run(cfg: DatabaseConfig) -> Result<bool> {
         let instance = Db2Instance::new(&cfg)?;
         let (exit_code, output) = instance.run_shell(&format!(
             "db2 connect to {}{} > /dev/null && db2 connect reset > /dev/null",
-            instance.database,
+            instance.alias(),
             instance.credentials_clause()
         ))?;
         if exit_code != Some(0) {

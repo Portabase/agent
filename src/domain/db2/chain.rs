@@ -27,6 +27,7 @@ pub(crate) struct ChainFacts {
     pub trackmod_enabled: bool,
     pub latest_backup_timestamp: Option<String>,
     pub latest_restore_timestamp: Option<String>,
+    pub database: String,
 }
 
 pub(crate) struct ChainBackup {
@@ -67,6 +68,12 @@ pub(crate) fn decide(
         Ok(parent) => parent,
         Err(error) => return full(format!("parent manifest could not be read: {error:#}")),
     };
+    if parent.database != facts.database {
+        return full(format!(
+            "the images are now named {} instead of {} (server or connection settings changed), so a new chain starts",
+            facts.database, parent.database
+        ));
+    }
     if let Some(restore) = facts
         .latest_restore_timestamp
         .as_deref()
@@ -110,9 +117,11 @@ pub(crate) fn history_timestamps(query_output: &str) -> (Option<String>, Option<
 }
 
 fn chain_facts(instance: &Db2Instance, logger: &JobLogger) -> Result<ChainFacts> {
-    let database = &instance.database;
-    let configuration =
-        instance.run_db2_command_checked(&format!("db2 get db cfg for {database}"), logger)?;
+    let database = instance.alias();
+    let configuration = instance.run_db2_command_checked(
+        &format!("{}db2 get db cfg for {database}", instance.attach_clause()),
+        logger,
+    )?;
     let history = instance.run_db2_command_checked(
         &format!(
             "db2 connect to {database}{} > /dev/null && db2 -x \"select max(case when operation = 'B' then start_time end), max(case when operation = 'R' then start_time end) from sysibmadm.db_history where sqlcode is null\"",
@@ -125,6 +134,7 @@ fn chain_facts(instance: &Db2Instance, logger: &JobLogger) -> Result<ChainFacts>
         trackmod_enabled: trackmod_enabled(&configuration),
         latest_backup_timestamp,
         latest_restore_timestamp,
+        database: database.to_string(),
     })
 }
 
@@ -159,7 +169,7 @@ pub async fn take(
             .unwrap_or_default();
         let chain_manifest = ChainManifest {
             timestamp: image_timestamp(image_file_name)?.to_string(),
-            database: instance.database.clone(),
+            database: instance.alias().to_string(),
             kind: kind.name().to_string(),
         };
         Ok(ChainBackup {
