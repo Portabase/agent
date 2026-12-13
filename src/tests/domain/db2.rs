@@ -238,6 +238,7 @@ fn remote_settings_are_checked() {
         .to_string()
         .contains("password"));
     assert!(Db2Instance::new(&remote_config("db2;reboot")).is_err());
+    assert!(Db2Instance::new(&remote_config("db2_server")).is_ok());
     let mut spaced = remote_config("db-db2");
     spaced
         .options
