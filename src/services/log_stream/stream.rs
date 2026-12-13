@@ -484,20 +484,21 @@ async fn supervise(
         *receiver = None;
     } else if receiver.is_none() && !over_limit {
         info!("Log stream {}: resuming pg_receivewal", cfg.generated_id);
-        discard_partial_segments(spool)?;
+        discard_partial_segments(spool).await?;
         *receiver = Some(Receiver::start(cfg, facts, spool)?);
     }
     Ok(complete)
 }
 
-fn discard_partial_segments(spool: &Path) -> Result<()> {
-    for entry in std::fs::read_dir(spool)? {
-        let path = entry?.path();
+async fn discard_partial_segments(spool: &Path) -> Result<()> {
+    let mut entries = tokio::fs::read_dir(spool).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
         if path
             .extension()
             .is_some_and(|extension| extension == "partial")
         {
-            std::fs::remove_file(&path)?;
+            tokio::fs::remove_file(&path).await?;
         }
     }
     Ok(())

@@ -23,17 +23,18 @@ use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use serde_json::json;
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 use tokio_postgres::Client;
 use tracing::{info, warn};
 
 const SWITCH_WAIT: Duration = Duration::from_secs(10);
 const SWITCH_POLL: Duration = Duration::from_millis(200);
 const ZSTD_LEVEL: i32 = 3;
+const SOURCE_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub enum ShipOutcome {
@@ -89,10 +90,14 @@ pub async fn once(
         return Ok(ShipOutcome::Nothing);
     }
 
-    let client = source_client(cfg, client).await?;
     let switched = match paused {
         true => None,
-        false => Some(switch(client, segment_size).await?),
+        false => Some(
+            on_source(cfg, client, SOURCE_QUERY_TIMEOUT, async |source| {
+                switch(source, segment_size).await
+            })
+            .await?,
+        ),
     };
     let run = match switched {
         Some((_, target)) => {
@@ -160,7 +165,10 @@ pub async fn once(
     });
     *gap = false;
     *covered_until = Some(covered);
-    slots::advance(client, &durable_slot(&cfg.generated_id), end).await?;
+    on_source(cfg, client, SOURCE_QUERY_TIMEOUT, async |source| {
+        slots::advance(source, &durable_slot(&cfg.generated_id), end).await
+    })
+    .await?;
     for segment in &run {
         tokio::fs::remove_file(&segment.path).await?;
     }
@@ -183,21 +191,29 @@ async fn switch(client: &Client, segment_size: u64) -> Result<(DateTime<Utc>, u6
     ))
 }
 
-async fn source_client<'a>(
+pub async fn on_source<T>(
     cfg: &DatabaseConfig,
-    client: &'a mut Option<Client>,
-) -> Result<&'a Client> {
+    client: &mut Option<Client>,
+    limit: Duration,
+    query: impl AsyncFnOnce(&Client) -> Result<T>,
+) -> Result<T> {
+    let stalled = || anyhow!("The source did not answer within {limit:?}; reconnecting");
     let open = match client.take().filter(|open| !open.is_closed()) {
         Some(open) => open,
-        None => connect(cfg).await?,
+        None => timeout(limit, connect(cfg))
+            .await
+            .map_err(|_| stalled())??,
     };
-    Ok(client.insert(open))
+    let answer = timeout(limit, query(&open)).await.map_err(|_| stalled())?;
+    *client = Some(open);
+    answer
 }
 
 async fn partial_holds_commit(bin_dir: &Path, spool: &Path, segment_size: u64) -> Result<bool> {
     let mut partial = None;
-    for entry in fs::read_dir(spool)? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
+    let mut entries = tokio::fs::read_dir(spool).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(segment_name) = name.strip_suffix(".partial")
             && let Some((timeline, start)) = parse_segment_file_name(segment_name, segment_size)
         {
@@ -209,7 +225,10 @@ async fn partial_holds_commit(bin_dir: &Path, spool: &Path, segment_size: u64) -
     };
     let peek = tempfile::tempdir_in(spool)?;
     let linked = peek.path().join(&name);
-    if fs::hard_link(spool.join(format!("{name}.partial")), &linked).is_err() {
+    if tokio::fs::hard_link(spool.join(format!("{name}.partial")), &linked)
+        .await
+        .is_err()
+    {
         return Ok(true);
     }
     let segment = Segment {

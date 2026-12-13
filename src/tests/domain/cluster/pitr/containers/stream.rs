@@ -1152,3 +1152,28 @@ async fn a_gap_forgets_the_coverage_before_it() {
 
     assert_eq!(declares.len(), 1, "{declares:#?}");
 }
+
+#[tokio::test]
+async fn a_stalled_source_query_times_out_and_reconnects() {
+    use crate::services::log_stream::ship::on_source;
+    let source = source().await;
+    let limit = Duration::from_secs(1);
+    let backend = async |client: &tokio_postgres::Client| -> anyhow::Result<i32> {
+        Ok(client.query_one("SELECT pg_backend_pid()", &[]).await?.get(0))
+    };
+    let mut client = None;
+    let first = on_source(&source.cfg, &mut client, limit, backend).await.unwrap();
+    assert_eq!(on_source(&source.cfg, &mut client, limit, backend).await.unwrap(), first);
+
+    let started = Instant::now();
+    let stalled = on_source(&source.cfg, &mut client, limit, async |client| {
+        client.batch_execute("SELECT pg_sleep(10)").await?;
+        Ok(())
+    })
+    .await;
+    assert!(stalled.is_err());
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(client.is_none());
+
+    assert_ne!(on_source(&source.cfg, &mut client, limit, backend).await.unwrap(), first);
+}
