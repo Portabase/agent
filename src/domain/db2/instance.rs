@@ -11,6 +11,8 @@ use std::time::Instant;
 pub(crate) const ONLINE_BACKUP_NEEDS_ARCHIVE_LOGGING: &str = "SQL2413N";
 pub(crate) const CLP_WARNING_EXIT_CODE: i32 = 2;
 const DATABASE_IN_USE: &str = "SQL1035N";
+const LOGS_NOT_IN_IMAGE: &str = "SQL2581N";
+const DATABASE_NOT_FOUND: [&str; 2] = ["SQL30061N", "SQL1013N"];
 const DATABASE_IN_USE_ATTEMPTS: u32 = 10;
 
 pub(crate) const DEFAULT_REMOTE_PORT: u16 = 50000;
@@ -56,6 +58,14 @@ pub(crate) fn image_includes_logs(image_header: &str) -> bool {
     image_header
         .lines()
         .any(|line| line.trim_start().starts_with("Includes Logs") && line.contains("-- 1"))
+}
+
+pub(crate) fn logs_missing(output: &str) -> bool {
+    output.contains(LOGS_NOT_IN_IMAGE)
+}
+
+pub(crate) fn database_not_found(output: &str) -> bool {
+    DATABASE_NOT_FOUND.iter().any(|code| output.contains(code))
 }
 
 pub(crate) fn rollforward_pending(database_configuration: &str) -> bool {
@@ -327,7 +337,7 @@ impl Db2Instance {
 
     pub(crate) fn prepare_dir(&self, path: &Path) -> Result<()> {
         if self.remote.is_some() {
-            return open_to_server(path);
+            return open_to_server(path, 0o777);
         }
         if !self.running_as_root {
             return Ok(());
@@ -358,14 +368,18 @@ pub(crate) fn remove_work_dir(path: &Path, logger: &JobLogger) {
     }
 }
 
+pub(crate) fn make_readable(path: &Path) -> Result<()> {
+    open_to_server(path, 0o644)
+}
+
 #[cfg(unix)]
-fn open_to_server(path: &Path) -> Result<()> {
+fn open_to_server(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .with_context(|| format!("Cannot open {} to the Db2 server", path.display()))
 }
 
 #[cfg(not(unix))]
-fn open_to_server(_path: &Path) -> Result<()> {
+fn open_to_server(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }

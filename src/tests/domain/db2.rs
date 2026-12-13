@@ -2,8 +2,8 @@ use crate::domain::db2::chain::{
     self, ChainFacts, ChainManifest, Decision, decide, history_timestamps, trackmod_enabled,
 };
 use crate::domain::db2::instance::{
-    Db2Instance, catalog_name, identifier, image_includes_logs, image_timestamp,
-    rollforward_pending,
+    Db2Instance, catalog_name, database_not_found, identifier, image_includes_logs,
+    image_timestamp, logs_missing, rollforward_pending,
 };
 use crate::domain::db2::restore::{restore_order, run_chain};
 use crate::domain::factory::DatabaseFactory;
@@ -53,6 +53,19 @@ fn image_header_tells_whether_logs_are_included() {
     assert!(!image_includes_logs(
         "\tBackup Mode -- 0 (Offline)\n\tIncludes Logs                  -- 0 (No)\n"
     ));
+}
+
+#[test]
+fn logs_missing_reads_sql2581n() {
+    assert!(logs_missing("SQL2581N  Restore is unable to extract log files or restore a log directory from the backup image to the specified path. Reason code \"1\"."));
+    assert!(!logs_missing("DB20000I  The RESTORE DATABASE command completed successfully."));
+}
+
+#[test]
+fn database_not_found_reads_remote_and_local_codes() {
+    assert!(database_not_found("SQL30061N  The database alias or database name \"PBCOPY  \" was not found at the remote node."));
+    assert!(database_not_found("SQL1013N  The database alias name or database name \"NOSUCH\" could not be found."));
+    assert!(!database_not_found("SQL1117N  A connection to or activation of database \"TESTDB\" cannot be made because of ROLL-FORWARD PENDING."));
 }
 
 #[test]

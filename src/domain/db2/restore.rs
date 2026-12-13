@@ -1,5 +1,6 @@
 use super::instance::{
-    Db2Instance, identifier, image_includes_logs, image_timestamp, rollforward_pending,
+    Db2Instance, database_not_found, identifier, image_includes_logs, image_timestamp,
+    logs_missing, make_readable, remove_work_dir, rollforward_pending,
 };
 use crate::services::backup::logger::JobLogger;
 use crate::services::config::DatabaseConfig;
@@ -53,7 +54,41 @@ pub(crate) fn restore_order(image_count: usize) -> Vec<usize> {
 
 fn restore_images(cfg: &DatabaseConfig, image_paths: &[PathBuf], logger: &JobLogger) -> Result<()> {
     let instance = Db2Instance::new(cfg)?;
-    let target_database = &instance.database;
+    let Some(remote) = &instance.remote else {
+        return restore_from(&instance, cfg, image_paths, logger);
+    };
+    let staging = remote.agent_dir.join(&instance.work_name);
+    let outcome = stage_images(&instance, &staging, image_paths)
+        .and_then(|staged| restore_from(&instance, cfg, &staged, logger));
+    remove_work_dir(&staging, logger);
+    outcome
+}
+
+fn stage_images(instance: &Db2Instance, staging: &Path, image_paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let _ = std::fs::remove_dir_all(staging);
+    std::fs::create_dir_all(staging)
+        .with_context(|| format!("Failed to create {}", staging.display()))?;
+    instance.prepare_dir(staging)?;
+    image_paths
+        .iter()
+        .map(|path| {
+            let staged = staging.join(path.file_name().context("Restore file has no name")?);
+            std::fs::copy(path, &staged).with_context(|| {
+                format!("Failed to copy {} into the shared folder", path.display())
+            })?;
+            make_readable(&staged)?;
+            Ok(staged)
+        })
+        .collect()
+}
+
+fn restore_from(
+    instance: &Db2Instance,
+    cfg: &DatabaseConfig,
+    image_paths: &[PathBuf],
+    logger: &JobLogger,
+) -> Result<()> {
+    let target_database = instance.alias();
     let images = image_paths
         .iter()
         .map(|path| describe(cfg, path))
@@ -77,16 +112,23 @@ fn restore_images(cfg: &DatabaseConfig, image_paths: &[PathBuf], logger: &JobLog
     let _ = std::fs::remove_dir_all(&logs_dir);
     std::fs::create_dir_all(&logs_dir)?;
     instance.prepare_dir(&logs_dir)?;
-    let logs_dir_path = logs_dir.display();
-    let target_path = image_paths
-        .last()
-        .context("No Db2 backup image to restore")?;
-    let target_header = instance
-        .run_db2_command_checked(&format!("db2ckbkp -h {}", target_path.display()), logger)?;
-    let log_target_clause = if image_includes_logs(&target_header) {
-        format!(" logtarget {logs_dir_path}")
-    } else {
-        String::new()
+    let logs_dir_path = instance.path_arg(&logs_dir)?;
+    let log_target_clause = match &instance.remote {
+        Some(_) => format!(" logtarget {logs_dir_path}"),
+        None => {
+            let target_path = image_paths
+                .last()
+                .context("No Db2 backup image to restore")?;
+            let target_header = instance.run_db2_command_checked(
+                &format!("db2ckbkp -h {}", target_path.display()),
+                logger,
+            )?;
+            if image_includes_logs(&target_header) {
+                format!(" logtarget {logs_dir_path}")
+            } else {
+                String::new()
+            }
+        }
     };
     let credentials = instance.credentials_clause();
     let into_clause = if source_database.eq_ignore_ascii_case(target_database) {
@@ -104,44 +146,75 @@ fn restore_images(cfg: &DatabaseConfig, image_paths: &[PathBuf], logger: &JobLog
             target.timestamp
         ),
     );
-    let quiesced = instance.quiesce(logger).is_ok();
-    if !quiesced {
-        logger.log(
-            "info",
-            format!("{target_database} could not be quiesced (it may not exist yet)"),
-        );
-    }
+    let quiesced = match instance.quiesce(logger) {
+        Ok(()) => true,
+        Err(error) => {
+            if let Some(remote) = &instance.remote
+                && database_not_found(&format!("{error:#}"))
+            {
+                anyhow::bail!(
+                    "{database} was not found on {host}:{port}; remote restores replace an existing database (create it first with db2 create db {database})",
+                    database = instance.database,
+                    host = remote.host,
+                    port = remote.port
+                );
+            }
+            logger.log(
+                "info",
+                format!("{target_database} could not be quiesced (it may not exist yet)"),
+            );
+            false
+        }
+    };
 
     let restore_outcome = (|| -> Result<()> {
         let order = restore_order(images.len());
+        let mut logs_extracted = !log_target_clause.is_empty();
         for (step, index) in order.iter().enumerate() {
             let image = &images[*index];
             let is_first = step == 0;
             let is_last = step == order.len() - 1;
             let replace_clause = if is_first { " replace existing" } else { "" };
-            let logs_clause = if is_last {
-                log_target_clause.as_str()
-            } else {
-                ""
+            let image_directory = instance.path_arg(image.directory)?;
+            let run_step = |logs_clause: &str| {
+                let restore_step = format!(
+                    "db2 restore db {source_database}{credentials}{incremental_clause} from {image_directory} taken at {}{into_clause}{logs_clause}{replace_clause} without prompting",
+                    image.timestamp
+                );
+                if is_first {
+                    instance.run_db2_command_when_free(&restore_step, logger)
+                } else {
+                    instance.run_db2_command_checked(&restore_step, logger)
+                }
             };
-            let restore_step = format!(
-                "db2 restore db {source_database}{credentials}{incremental_clause} from {} taken at {}{into_clause}{logs_clause}{replace_clause} without prompting",
-                image.directory.display(),
-                image.timestamp
-            );
-            if is_first {
-                instance.run_db2_command_when_free(&restore_step, logger)?;
-            } else {
-                instance.run_db2_command_checked(&restore_step, logger)?;
+            let logs_clause = if is_last { log_target_clause.as_str() } else { "" };
+            match run_step(logs_clause) {
+                Err(error)
+                    if instance.remote.is_some()
+                        && !logs_clause.is_empty()
+                        && logs_missing(&format!("{error:#}")) =>
+                {
+                    logger.log(
+                        "info",
+                        "The image holds no logs: restoring it again without a log target",
+                    );
+                    logs_extracted = false;
+                    run_step("")?;
+                }
+                outcome => {
+                    outcome?;
+                }
             }
         }
-        let database_configuration = instance
-            .run_db2_command_checked(&format!("db2 get db cfg for {target_database}"), logger)?;
+        let database_configuration = instance.run_db2_command_checked(
+            &format!("{}db2 get db cfg for {target_database}", instance.attach_clause()),
+            logger,
+        )?;
         if rollforward_pending(&database_configuration) {
-            let overflow_clause = if log_target_clause.is_empty() {
-                String::new()
-            } else {
+            let overflow_clause = if logs_extracted {
                 format!(" overflow log path \\({logs_dir_path}\\) noretrieve")
+            } else {
+                String::new()
             };
             instance.run_db2_command_checked(
                 &format!("db2 rollforward db {target_database}{credentials} to end of backup and complete{overflow_clause}"),
