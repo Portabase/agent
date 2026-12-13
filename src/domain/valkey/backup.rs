@@ -106,7 +106,7 @@ mod tests {
     use crate::services::config::DbType;
 
     #[test]
-    fn password_goes_through_env_not_args() {
+    fn password_goes_through_env_only_when_set() {
         let cfg = DatabaseConfig {
             name: "n".into(),
             database: "0".into(),
@@ -132,7 +132,16 @@ mod tests {
         assert!(
             std_cmd
                 .get_envs()
-                .any(|(key, value)| key == "REDISCLI_AUTH" && value.is_some_and(|value| value == "s3cret"))
+                .any(|(key, value)| key == "REDISCLI_AUTH"
+                    && value.is_some_and(|value| value == "s3cret"))
         );
+
+        let open_cfg = DatabaseConfig {
+            password: "".into(),
+            ..cfg
+        };
+        let open_std_cmd = build_backup_command(&open_cfg, Path::new("/tmp/x.rdb"));
+        assert!(!open_std_cmd.get_args().any(|arg| arg == "-a"));
+        assert!(!open_std_cmd.get_envs().any(|(key, _)| key == "REDISCLI_AUTH"));
     }
 }
