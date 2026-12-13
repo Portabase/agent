@@ -70,13 +70,13 @@ fn restore_images(cfg: &DatabaseConfig, image_paths: &[PathBuf], logger: &JobLog
         );
     }
     for image in &images {
-        instance.give_to_instance_owner(image.directory)?;
+        instance.prepare_dir(image.directory)?;
     }
 
     let logs_dir = target.directory.join("logs");
     let _ = std::fs::remove_dir_all(&logs_dir);
     std::fs::create_dir_all(&logs_dir)?;
-    instance.give_to_instance_owner(&logs_dir)?;
+    instance.prepare_dir(&logs_dir)?;
     let logs_dir_path = logs_dir.display();
     let target_path = image_paths
         .last()
@@ -104,7 +104,7 @@ fn restore_images(cfg: &DatabaseConfig, image_paths: &[PathBuf], logger: &JobLog
             target.timestamp
         ),
     );
-    let quiesced = instance.quiesce(logger);
+    let quiesced = instance.quiesce(logger).is_ok();
     if !quiesced {
         logger.log(
             "info",

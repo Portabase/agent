@@ -56,7 +56,7 @@ pub(crate) fn take_image(
     let image_dir = backup_dir.join(format!("{}_db2", cfg.generated_id));
     std::fs::create_dir_all(&image_dir)
         .with_context(|| format!("Failed to create {}", image_dir.display()))?;
-    instance.give_to_instance_owner(&image_dir)?;
+    instance.prepare_dir(&image_dir)?;
     let image_dir_path = image_dir.display();
 
     let credentials = instance.credentials_clause();
@@ -71,7 +71,7 @@ pub(crate) fn take_image(
                 "warn",
                 format!("{database} uses circular logging (LOGARCHMETH1 is OFF): taking an offline backup, open connections are closed while it runs"),
             );
-            let quiesced = instance.quiesce(logger);
+            let quiesced = instance.quiesce(logger).is_ok();
             let offline_backup = instance.run_db2_command_when_free(
                 &format!(
                     "db2 deactivate db {database}{credentials}; db2 backup db {database}{credentials}{kind_clause} to {image_dir_path} compress without prompting"

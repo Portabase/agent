@@ -2,7 +2,8 @@ use crate::domain::db2::chain::{
     self, ChainFacts, ChainManifest, Decision, decide, history_timestamps, trackmod_enabled,
 };
 use crate::domain::db2::instance::{
-    identifier, image_includes_logs, image_timestamp, rollforward_pending,
+    Db2Instance, catalog_name, identifier, image_includes_logs, image_timestamp,
+    rollforward_pending,
 };
 use crate::domain::db2::restore::{restore_order, run_chain};
 use crate::domain::factory::DatabaseFactory;
@@ -11,6 +12,7 @@ use crate::services::api::models::agent::backup::ParentOffer;
 use crate::services::backup::logger::JobLogger;
 use crate::services::config::{DatabaseConfig, DbType};
 use chrono::{Duration, Utc};
+use std::path::Path;
 use std::sync::Arc;
 
 #[test]
@@ -56,18 +58,13 @@ fn rollforward_pending_reads_the_db_cfg_line() {
     assert!(!rollforward_pending("no such line"));
 }
 
-fn db2_config(database: &str) -> DatabaseConfig {
-    let password = std::env::var("DB2_TEST_PASSWORD").unwrap_or_default();
+fn base_config(database: &str) -> DatabaseConfig {
     DatabaseConfig {
         name: format!("Db2 {database}"),
         database: database.to_string(),
         db_type: DbType::Db2,
-        username: if password.is_empty() {
-            "".to_string()
-        } else {
-            "db2inst1".to_string()
-        },
-        password,
+        username: "".to_string(),
+        password: "".to_string(),
         port: 0,
         host: "".to_string(),
         generated_id: "5f0c2a64-3b1e-4a8e-9d0f-2f6f1f4b8c21".to_string(),
@@ -77,6 +74,129 @@ fn db2_config(database: &str) -> DatabaseConfig {
         container_name: None,
         options: std::collections::HashMap::new(),
     }
+}
+
+fn db2_config(database: &str) -> DatabaseConfig {
+    let password = std::env::var("DB2_TEST_PASSWORD").unwrap_or_default();
+    let mut config = base_config(database);
+    if !password.is_empty() {
+        config.username = "db2inst1".to_string();
+        config.password = password;
+    }
+    config
+}
+
+fn remote_config(host: &str) -> DatabaseConfig {
+    let mut config = base_config("TESTDB");
+    config.host = host.to_string();
+    config.username = "db2inst1".to_string();
+    config.password = "secret".to_string();
+    config
+        .options
+        .insert("bak_server_path".into(), serde_json::json!("/shared"));
+    config
+        .options
+        .insert("bak_agent_path".into(), serde_json::json!("/agent-shared"));
+    config
+}
+
+#[test]
+fn catalog_name_is_short_stable_and_follows_the_server() {
+    let name = catalog_name("5f0c2a64", "db-db2", 50000, "TESTDB");
+    assert_eq!(name.len(), 8);
+    assert!(name.starts_with("PB"));
+    assert!(name[2..]
+        .chars()
+        .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_lowercase()));
+    assert_eq!(name, catalog_name("5f0c2a64", "db-db2", 50000, "TESTDB"));
+    assert_ne!(name, catalog_name("5f0c2a64", "other-host", 50000, "TESTDB"));
+}
+
+#[test]
+fn local_instance_keeps_todays_commands() {
+    let instance = Db2Instance::new(&base_config("TESTDB")).unwrap();
+    assert!(instance.remote.is_none());
+    assert_eq!(instance.alias(), "TESTDB");
+    assert_eq!(instance.catalog_script(), "");
+    assert_eq!(instance.attach_clause(), "");
+    assert_eq!(
+        instance.path_arg(Path::new("/tmp/x/5f0c_db2")).unwrap(),
+        "'/tmp/x/5f0c_db2'"
+    );
+}
+
+#[test]
+fn remote_instance_catalogs_the_server_and_maps_paths() {
+    let instance = Db2Instance::new(&remote_config("db-db2")).unwrap();
+    let remote = instance.remote.as_ref().unwrap();
+    assert_eq!(remote.port, 50000);
+    assert_eq!(instance.alias(), remote.name);
+    let script = instance.catalog_script();
+    assert!(script.contains(&format!(
+        "db2 catalog tcpip node {} remote db-db2 server 50000",
+        remote.name
+    )));
+    assert!(script.contains(&format!(
+        "db2 catalog db TESTDB as {} at node {}",
+        remote.name, remote.name
+    )));
+    assert!(instance.attach_clause().contains(&format!(
+        "db2 attach to {} user db2inst1 using \"$DB2_PASSWORD\"",
+        remote.name
+    )));
+    let work_dir = instance.work_dir(Path::new("/tmp/ignored"));
+    assert_eq!(work_dir, Path::new("/agent-shared").join(&instance.work_name));
+    assert_eq!(
+        instance.path_arg(&work_dir.join("logs")).unwrap(),
+        format!("'/shared/{}/logs'", instance.work_name)
+    );
+    assert!(instance.path_arg(Path::new("/elsewhere")).is_err());
+}
+
+#[test]
+fn remote_paths_keep_windows_separators() {
+    let mut config = remote_config("db-db2");
+    config.options.insert(
+        "bak_server_path".into(),
+        serde_json::json!(r"D:\PortabaseBackups"),
+    );
+    let instance = Db2Instance::new(&config).unwrap();
+    let work_dir = instance.work_dir(Path::new("/tmp"));
+    assert_eq!(
+        instance.path_arg(&work_dir.join("logs")).unwrap(),
+        format!(r"'D:\PortabaseBackups\{}\logs'", instance.work_name)
+    );
+}
+
+#[test]
+fn remote_settings_are_checked() {
+    let mut without_username = remote_config("db-db2");
+    without_username.username = "".into();
+    assert!(Db2Instance::new(&without_username)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("username"));
+    let mut without_password = remote_config("db-db2");
+    without_password.password = "".into();
+    assert!(Db2Instance::new(&without_password)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("password"));
+    assert!(Db2Instance::new(&remote_config("db2;reboot")).is_err());
+    let mut spaced = remote_config("db-db2");
+    spaced
+        .options
+        .insert("bak_agent_path".into(), serde_json::json!("/mnt/my share"));
+    assert!(Db2Instance::new(&spaced).is_err());
+    let mut missing = remote_config("db-db2");
+    missing.options.remove("bak_server_path");
+    assert!(Db2Instance::new(&missing)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("bak_server_path"));
 }
 
 fn run_sql(database: &str, statement: &str) -> String {
