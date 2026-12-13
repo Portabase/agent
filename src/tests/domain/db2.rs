@@ -636,3 +636,12 @@ async fn db2_incremental_chain_restores_any_backup_of_the_chain() {
         "a backup taken outside Portabase breaks the chain"
     );
 }
+
+#[tokio::test]
+async fn a_db2_source_with_bad_settings_is_unreachable_without_failing_the_status_cycle() {
+    let mut config = remote_config("db-db2");
+    config
+        .options
+        .insert("bak_agent_path".into(), serde_json::json!("/mnt/my share"));
+    assert!(!crate::services::status::reachable(&config).await);
+}

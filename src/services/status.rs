@@ -16,7 +16,7 @@ use reqwest::Client;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
-use tracing::info;
+use tracing::{error, info};
 
 pub fn resolve_dashboard_config(
     status: &mut DatabaseStatus,
@@ -103,6 +103,17 @@ pub fn payload_pitr(db: &DatabaseConfig, local_ids: &HashSet<String>) -> Option<
     }
 }
 
+pub(crate) async fn reachable(db: &DatabaseConfig) -> bool {
+    let db_engine = DatabaseFactory::create_for_backup(db.clone()).await;
+    match db_engine.ping().await {
+        Ok(reachable) => reachable,
+        Err(error) => {
+            error!("Ping {} failed: {error:#}", db.name);
+            false
+        }
+    }
+}
+
 pub struct StatusService {
     ctx: Arc<Context>,
     client: Client,
@@ -126,9 +137,7 @@ impl StatusService {
 
         let databases_payload: Vec<DatabasePayload> =
             try_join_all(databases.into_iter().map(|db| async move {
-                let db_engine = DatabaseFactory::create_for_backup(db.clone()).await;
-
-                let reachable = db_engine.ping().await?;
+                let reachable = reachable(db).await;
                 info!("Ping {} => {:?}", db.name, reachable);
 
                 Ok::<DatabasePayload, anyhow::Error>(DatabasePayload {
