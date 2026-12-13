@@ -321,7 +321,26 @@ fn facts(trackmod_enabled: bool, latest: Option<&str>) -> ChainFacts {
         trackmod_enabled,
         latest_backup_timestamp: latest.map(str::to_string),
         latest_restore_timestamp: None,
+        database: "TESTDB".to_string(),
     }
+}
+
+#[test]
+fn chain_restarts_when_the_image_name_changes() {
+    let mut current = facts(true, Some("20261202183000"));
+    current.database = "PB1A2B3C".into();
+    let decision = decide(
+        Some(&offer(
+            "parent-id",
+            chain_manifest("20261202183000", "full"),
+            0,
+            false,
+        )),
+        Utc::now(),
+        7,
+        &current,
+    );
+    assert!(matches!(decision, Decision::Full { ref reason } if reason.contains("PB1A2B3C")));
 }
 
 #[test]
