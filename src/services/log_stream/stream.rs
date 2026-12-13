@@ -420,7 +420,13 @@ async fn prepare(
                 }
             };
             if restart_lsn <= from {
-                slots::advance(&client, &durable, from).await?;
+                unverified_tail = stream
+                    .cursor
+                    .clone()
+                    .filter(|cursor| restart_lsn < from && cursor.tail_hash.is_some());
+                if unverified_tail.is_none() {
+                    slots::advance(&client, &durable, from).await?;
+                }
             } else {
                 warn!(
                     "Log stream {}: WAL between {from} and {restart_lsn} is gone",

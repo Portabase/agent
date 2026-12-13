@@ -577,6 +577,15 @@ async fn restore_copy(
 
 #[tokio::test]
 async fn rolled_back_source_with_slot_behind_is_refused() {
+    rolled_back_source_is_refused(true).await;
+}
+
+#[tokio::test]
+async fn rolled_back_source_without_its_slot_is_refused() {
+    rolled_back_source_is_refused(false).await;
+}
+
+async fn rolled_back_source_is_refused(slot_restored: bool) {
     let source = source().await;
     let copy = tempfile::TempDir::new().unwrap();
     copy_data_directory(&source.cfg, copy.path());
@@ -596,8 +605,13 @@ async fn rolled_back_source_with_slot_behind_is_refused() {
     let declared = source.declares().len();
 
     let (_restored, restored_cfg) = restore_copy(&source.cfg, copy.path()).await;
-    let client = put_durable_slot_back(&restored_cfg).await;
-    assert!(durable_restart_on(&client, &restored_cfg).await < archived);
+    let client = if slot_restored {
+        let client = put_durable_slot_back(&restored_cfg).await;
+        assert!(durable_restart_on(&client, &restored_cfg).await < archived);
+        client
+    } else {
+        connection::connect(&restored_cfg).await.unwrap()
+    };
     let mut written = 0;
     while written <= archived {
         execute(
