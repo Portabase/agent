@@ -19,12 +19,14 @@ for arch in "${ARCHES[@]}"; do
       apt-get update -qq
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates gnupg >/dev/null
       curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /tmp/pgdg.asc
-      fingerprint="$(gpg --show-keys --with-colons /tmp/pgdg.asc | awk -F: "/^fpr:/ { print \$10; exit }")"
-      if [ "$fingerprint" != "$FINGERPRINT" ]; then
-        echo "unexpected PGDG key fingerprint: $fingerprint" >&2
+      export GNUPGHOME="$(mktemp -d)"
+      gpg --quiet --import /tmp/pgdg.asc
+      gpg --armor --export "$FINGERPRINT" > /tmp/pgdg-pinned.asc
+      if [ ! -s /tmp/pgdg-pinned.asc ]; then
+        echo "the downloaded PGDG key file does not hold the key $FINGERPRINT" >&2
         exit 1
       fi
-      install -m 644 /tmp/pgdg.asc /etc/apt/trusted.gpg.d/pgdg.asc
+      install -m 644 /tmp/pgdg-pinned.asc /etc/apt/trusted.gpg.d/pgdg.asc
       echo "deb https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list
       apt-get update -qq
       cd "$(mktemp -d)"
