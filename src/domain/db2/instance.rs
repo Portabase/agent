@@ -12,6 +12,7 @@ pub(crate) const ONLINE_BACKUP_NEEDS_ARCHIVE_LOGGING: &str = "SQL2413N";
 pub(crate) const CLP_WARNING_EXIT_CODE: i32 = 2;
 const DATABASE_IN_USE: &str = "SQL1035N";
 const LOGS_NOT_IN_IMAGE: &str = "SQL2581N";
+const NO_LOGS_REASON: &str = "Reason code \"1\"";
 const DATABASE_NOT_FOUND: [&str; 2] = ["SQL30061N", "SQL1013N"];
 const DATABASE_IN_USE_ATTEMPTS: u32 = 10;
 
@@ -61,7 +62,7 @@ pub(crate) fn image_includes_logs(image_header: &str) -> bool {
 }
 
 pub(crate) fn logs_missing(output: &str) -> bool {
-    output.contains(LOGS_NOT_IN_IMAGE)
+    output.contains(LOGS_NOT_IN_IMAGE) && output.contains(NO_LOGS_REASON)
 }
 
 pub(crate) fn database_not_found(output: &str) -> bool {

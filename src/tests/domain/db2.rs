@@ -59,6 +59,7 @@ fn image_header_tells_whether_logs_are_included() {
 fn logs_missing_reads_sql2581n() {
     assert!(logs_missing("SQL2581N  Restore is unable to extract log files or restore a log directory from the backup image to the specified path. Reason code \"1\"."));
     assert!(!logs_missing("DB20000I  The RESTORE DATABASE command completed successfully."));
+    assert!(!logs_missing("SQL2581N  Restore is unable to extract log files or restore a log directory from the backup image to the specified path. Reason code \"2\"."));
 }
 
 #[test]
