@@ -652,6 +652,101 @@ async fn drop_database_preflight_preserves_data_when_unprivileged() {
 }
 
 #[tokio::test]
+async fn drop_schemas_preflight_preserves_data_when_role_lacks_rights() {
+    init_tracing_for_test();
+
+    let (_container, admin) = create_config().await;
+
+    crate::domain::postgres::connection::connect(&admin)
+        .await
+        .unwrap()
+        .batch_execute(
+            "CREATE ROLE app_owner LOGIN PASSWORD 'x';
+             CREATE SCHEMA aaa_app AUTHORIZATION app_owner;
+             CREATE TABLE aaa_app.keep_me(id int);
+             ALTER TABLE aaa_app.keep_me OWNER TO app_owner;",
+        )
+        .await
+        .unwrap();
+
+    let temp_dir = TempDir::new().unwrap();
+    let dump_file = crate::domain::postgres::backup::run(
+        admin.clone(),
+        PostgresDumpFormat::Fc,
+        temp_dir.path().to_path_buf(),
+        pg_dump_env(&admin),
+        Arc::new(JobLogger::new()),
+    )
+    .await
+    .unwrap();
+
+    let mut app = admin.clone();
+    app.username = "app_owner".into();
+    app.password = "x".into();
+    app.options
+        .insert("clean_mode".into(), serde_json::json!("drop_schemas"));
+
+    let format = crate::domain::postgres::connection::detect_format_from_file(&dump_file);
+    let res = crate::domain::postgres::restore::run(
+        app.clone(),
+        format,
+        dump_file,
+        pg_dump_env(&app),
+        Arc::new(JobLogger::new()),
+    )
+    .await;
+
+    let message = format!("{:#}", res.expect_err("preflight must reject a role that owns only some schemas"));
+    assert!(message.contains("CREATE on database testdb"), "{message}");
+    assert!(message.contains("ownership of schemas public"), "{message}");
+
+    let n: i64 = crate::domain::postgres::connection::connect(&admin)
+        .await
+        .unwrap()
+        .query_one("SELECT count(*) FROM pg_tables WHERE schemaname = 'aaa_app' AND tablename = 'keep_me'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 1, "preflight must fail before dropping anything");
+
+    crate::domain::postgres::connection::connect(&admin)
+        .await
+        .unwrap()
+        .batch_execute("ALTER DATABASE testdb OWNER TO app_owner;")
+        .await
+        .unwrap();
+
+    let dump_dir = TempDir::new().unwrap();
+    let dump_file = crate::domain::postgres::backup::run(
+        admin.clone(),
+        PostgresDumpFormat::Fc,
+        dump_dir.path().to_path_buf(),
+        pg_dump_env(&admin),
+        Arc::new(JobLogger::new()),
+    )
+    .await
+    .unwrap();
+    let format = crate::domain::postgres::connection::detect_format_from_file(&dump_file);
+    crate::domain::postgres::restore::run(app.clone(), format, dump_file, pg_dump_env(&app), Arc::new(JobLogger::new()))
+        .await
+        .expect("database owner restores with drop_schemas");
+
+    let owners: Vec<String> = crate::domain::postgres::connection::connect(&admin)
+        .await
+        .unwrap()
+        .query(
+            "SELECT tableowner FROM pg_tables WHERE schemaname = 'aaa_app' AND tablename = 'keep_me'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(owners, vec!["app_owner".to_string()]);
+}
+
+#[tokio::test]
 async fn drop_database_preserves_encoding_and_owner() {
     init_tracing_for_test();
 
