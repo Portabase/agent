@@ -1103,6 +1103,31 @@ async fn stop_action_removes_the_spool() {
 }
 
 #[tokio::test]
+async fn rejected_ticks_still_report_health() {
+    let source = source().await;
+    source.ledger.lock().unwrap().reject_all = true;
+    let running = start(&source, &source.cfg, None, ShipLimits::default());
+    let writing_until = Instant::now() + Duration::from_secs(3 * SHIP_SECONDS);
+    while Instant::now() < writing_until {
+        source.write(100).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    eventually("a health report while every archive is rejected", 90, async || {
+        running
+            .report()
+            .health
+            .is_some_and(|health| health.pending_commits)
+    })
+    .await;
+    let health = running.report().health.unwrap();
+    running.stop().await;
+
+    assert!(source.accepted().is_empty());
+    let slot = health.slot.expect("the durable slot is reported");
+    assert!(slot.safe_wal_size.unwrap() < slot.keep_limit.unwrap() + 16 * 1024 * 1024);
+}
+
+#[tokio::test]
 async fn rejected_archives_report_stalled() {
     let source = source().await;
     source.ledger.lock().unwrap().reject_all = true;
