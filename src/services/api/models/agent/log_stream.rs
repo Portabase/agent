@@ -67,6 +67,28 @@ pub struct LogStreamReport {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gap: Option<LogGap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<SourceHealth>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceHealth {
+    #[serde(rename = "checkedAt")]
+    pub checked_at: DateTime<Utc>,
+    #[serde(rename = "pendingCommits")]
+    pub pending_commits: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<SlotHealth>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SlotHealth {
+    #[serde(rename = "walStatus")]
+    pub wal_status: Option<String>,
+    #[serde(rename = "safeWalSize")]
+    pub safe_wal_size: Option<i64>,
+    #[serde(rename = "keepLimit")]
+    pub keep_limit: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

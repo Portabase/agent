@@ -621,9 +621,58 @@ fn log_stream_report_serializes() {
         lineage: Some("7301:1".into()),
         error: None,
         gap: None,
+        health: None,
     };
     assert_eq!(
         serde_json::to_value(report).unwrap(),
         json!({"state": "streaming", "position": "100", "lineage": "7301:1"})
+    );
+}
+
+#[test]
+fn report_without_health_omits_it() {
+    use crate::services::api::models::agent::log_stream::{LogStreamReport, LogStreamState};
+    let report = LogStreamReport {
+        state: LogStreamState::Streaming,
+        position: None,
+        lineage: None,
+        error: None,
+        gap: None,
+        health: None,
+    };
+    let value = serde_json::to_value(report).unwrap();
+    assert!(value.get("health").is_none(), "{value}");
+}
+
+#[test]
+fn report_health_serialises_camel_case() {
+    use crate::services::api::models::agent::log_stream::{LogStreamReport, LogStreamState, SlotHealth, SourceHealth};
+    let checked_at = chrono::DateTime::parse_from_rfc3339("2026-12-14T17:31:23Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let report = LogStreamReport {
+        state: LogStreamState::Streaming,
+        position: None,
+        lineage: None,
+        error: None,
+        gap: None,
+        health: Some(SourceHealth {
+            checked_at,
+            pending_commits: false,
+            slot: Some(SlotHealth {
+                wal_status: Some("reserved".into()),
+                safe_wal_size: Some(2_147_483_648),
+                keep_limit: Some(2_147_483_648),
+            }),
+        }),
+    };
+    assert_eq!(
+        serde_json::to_value(report).unwrap()["health"],
+        json!({"checkedAt": "2026-12-14T17:31:23Z", "pendingCommits": false, "slot": {"walStatus": "reserved", "safeWalSize": 2147483648_i64, "keepLimit": 2147483648_i64}})
+    );
+    let without_slot = SourceHealth { checked_at, pending_commits: true, slot: None };
+    assert_eq!(
+        serde_json::to_value(without_slot).unwrap(),
+        json!({"checkedAt": "2026-12-14T17:31:23Z", "pendingCommits": true})
     );
 }

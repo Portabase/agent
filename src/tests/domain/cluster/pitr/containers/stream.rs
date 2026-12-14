@@ -310,6 +310,7 @@ fn start(
         lineage: None,
         error: None,
         gap: None,
+        health: None,
     }));
     let cancel = CancellationToken::new();
     let handle = tokio::spawn(run(
