@@ -847,7 +847,11 @@ async fn failed_drop_keeps_its_connection_settings_for_retries() {
     eventually("the receiver", 30, async || source.receiving().await).await;
 
     let proxied_port = free_port();
-    let proxied = DatabaseConfig { port: proxied_port, ..source.cfg.clone() };
+    let proxied = DatabaseConfig {
+        host: "127.0.0.1".to_string(),
+        port: proxied_port,
+        ..source.cfg.clone()
+    };
     let no_config = DatabasesConfig { databases: vec![] };
     service.reconcile(
         &[status(&proxied, "drop")],
