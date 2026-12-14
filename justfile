@@ -47,6 +47,11 @@ churn-postgres-physical:
         -c "UPDATE events SET payload = md5(random()::text) || substr(payload, 33) WHERE id <= 20000" \
         -c "INSERT INTO events (kind, payload) SELECT 'audit', md5(random()::text) FROM generate_series(1, 10000)"
 
+# Point-in-time recovery source (databases.json: "Test database - PostgreSQL PITR").
+# Each run adds one mark and prints its time: restore to a time between two marks
+seed-postgres-pitr:
+    docker exec -i db-postgres-pitr psql -v ON_ERROR_STOP=1 -U devuser -d devdb_pitr < ./scripts/postgres/seed-pitr.sql
+
 seed-sqlite:
     echo "Seeding SQLite..."
     bash ./scripts/sqlite/seed.sh
