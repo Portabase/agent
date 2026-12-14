@@ -47,6 +47,23 @@ services:
     networks:
       - portabase
 
+  db-postgres-pitr:
+    container_name: db-postgres-pitr
+    image: postgres:18-alpine
+    command: ["postgres", "-c", "summarize_wal=on", "-c", "checkpoint_timeout=60s", "-c", "max_slot_wal_keep_size=2GB"]
+    ports:
+      - "5442:5432"
+    volumes:
+      - postgres-data-pitr:/var/lib/postgresql
+      - ./scripts/postgres/physical-init.sh:/docker-entrypoint-initdb.d/10-physical.sh:ro
+      - ./scripts/postgres/pitr-init.sh:/docker-entrypoint-initdb.d/20-pitr.sh:ro
+    environment:
+      - POSTGRES_DB=devdb_pitr
+      - POSTGRES_USER=devuser
+      - POSTGRES_PASSWORD=changeme
+    networks:
+      - portabase
+
   db-postgres-19:
     container_name: db-postgres-19
     image: postgres:19-alpine
@@ -271,6 +288,7 @@ volumes:
   postgres-data:
   postgres-data-2:
   postgres-data-physical:
+  postgres-data-pitr:
   postgres-data-19:
   mariadb-data:
   mysql-data:

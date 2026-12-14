@@ -271,6 +271,22 @@
       }
     },
     {
+      "name": "Test database - PostgreSQL PITR",
+      "type": "postgresql-cluster",
+      "host": "db-postgres-pitr",
+      "port": 5432,
+      "username": "portabase_backup",
+      "password": "changeme-physical",
+      "database": "postgres",
+      "generated_id": "91740000-0000-4000-8000-000000000001",
+      "options": {
+        "method": "physical",
+        "full_every_days": 7,
+        "pitr": true,
+        "log_ship_seconds": 10
+      }
+    },
+    {
       "name": "Test database - PostgreSQL 19",
       "database": "devdb19",
       "type": "postgresql",
