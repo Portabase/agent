@@ -646,7 +646,9 @@ fn report_without_health_omits_it() {
 
 #[test]
 fn report_health_serialises_camel_case() {
-    use crate::services::api::models::agent::log_stream::{LogStreamReport, LogStreamState, SlotHealth, SourceHealth};
+    use crate::services::api::models::agent::log_stream::{
+        LogStreamReport, LogStreamState, SlotHealth, SourceHealth,
+    };
     let checked_at = chrono::DateTime::parse_from_rfc3339("2026-12-14T17:31:23Z")
         .unwrap()
         .with_timezone(&chrono::Utc);
@@ -670,7 +672,11 @@ fn report_health_serialises_camel_case() {
         serde_json::to_value(report).unwrap()["health"],
         json!({"checkedAt": "2026-12-14T17:31:23Z", "pendingCommits": false, "slot": {"walStatus": "reserved", "safeWalSize": 2147483648_i64, "keepLimit": 2147483648_i64}})
     );
-    let without_slot = SourceHealth { checked_at, pending_commits: true, slot: None };
+    let without_slot = SourceHealth {
+        checked_at,
+        pending_commits: true,
+        slot: None,
+    };
     assert_eq!(
         serde_json::to_value(without_slot).unwrap(),
         json!({"checkedAt": "2026-12-14T17:31:23Z", "pendingCommits": true})

@@ -11,7 +11,7 @@ use crate::domain::postgres::cluster::pitr::{CursorFacts, durable_slot, slots};
 use crate::domain::postgres::connection::{connect, select_pg_path};
 use crate::services::api::models::agent::log_stream::{
     DeclareOutcome, LogArchiveCopyRef, LogArchiveCopyUpdate, LogArchiveDeclare, LogArchiveFinish,
-    LogCursor,
+    LogCursor, SlotHealth, SourceHealth,
 };
 use crate::services::api::models::agent::status::DatabaseStorage;
 use crate::services::backup::logger::JobLogger;
@@ -215,6 +215,64 @@ pub async fn verify_tail(
     })
     .await?;
     Ok(true)
+}
+
+pub async fn source_health(
+    cfg: &DatabaseConfig,
+    facts: &StreamFacts,
+    spool: &Path,
+    client: &mut Option<Client>,
+    shipped_until: Option<u64>,
+) -> Result<SourceHealth> {
+    let durable = durable_slot(&cfg.generated_id);
+    let (checked_at, slot) = on_source(cfg, client, SOURCE_QUERY_TIMEOUT, async |source| {
+        slot_health(source, &durable).await
+    })
+    .await?;
+    let segment_size = facts.segment_size;
+    let unshipped_segment = list_complete(spool, segment_size)
+        .await?
+        .iter()
+        .any(|segment| {
+            shipped_until.is_none_or(|position| segment.start + segment_size > position)
+        });
+    let pending_commits = unshipped_segment
+        || partial_holds_commit(
+            &select_pg_path(&facts.major.to_string()),
+            spool,
+            segment_size,
+        )
+        .await?;
+    Ok(SourceHealth {
+        checked_at,
+        pending_commits,
+        slot,
+    })
+}
+
+async fn slot_health(
+    client: &Client,
+    durable: &str,
+) -> Result<(DateTime<Utc>, Option<SlotHealth>)> {
+    let row = client
+        .query_one(
+            "SELECT floor(extract(epoch FROM now()) * 1000000)::int8, slot.slot_name IS NOT NULL, \
+             slot.wal_status, slot.safe_wal_size, pg_size_bytes(current_setting('max_slot_wal_keep_size')) \
+             FROM (SELECT 1) AS anchor LEFT JOIN pg_replication_slots slot ON slot.slot_name = $1",
+            &[&durable],
+        )
+        .await?;
+    let checked_at = DateTime::from_timestamp_micros(row.try_get(0)?)
+        .ok_or_else(|| anyhow!("The server returned an invalid time"))?;
+    let slot = match row.try_get::<_, bool>(1)? {
+        true => Some(SlotHealth {
+            wal_status: row.try_get(2)?,
+            safe_wal_size: row.try_get(3)?,
+            keep_limit: row.try_get(4)?,
+        }),
+        false => None,
+    };
+    Ok((checked_at, slot))
 }
 
 async fn switch(client: &Client, segment_size: u64) -> Result<(DateTime<Utc>, u64)> {

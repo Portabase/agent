@@ -418,6 +418,59 @@ async fn idle_source_ships_nothing() {
 }
 
 #[tokio::test]
+async fn idle_source_reports_up_to_date_health() {
+    let source = source().await;
+    let running = start(&source, &source.cfg, None, ShipLimits::default());
+    source.write(100).await;
+    eventually("a first archive", 60, async || source.accepted().len() == 1).await;
+    eventually("an up-to-date health", 3 * SHIP_SECONDS + 30, async || {
+        running
+            .report()
+            .health
+            .is_some_and(|health| !health.pending_commits)
+    })
+    .await;
+    let health = running.report().health.unwrap();
+    running.stop().await;
+    let slot = health.slot.expect("the durable slot is reported");
+    assert_eq!(slot.wal_status.as_deref(), Some("reserved"));
+    let (safe, limit) = (slot.safe_wal_size.unwrap(), slot.keep_limit.unwrap());
+    assert_eq!(limit, 10 * 1024 * 1024 * 1024);
+    assert!(
+        0 < safe && safe <= limit + 16 * 1024 * 1024,
+        "{safe} of {limit}"
+    );
+    let age = Utc::now() - health.checked_at;
+    assert!(
+        age < chrono::Duration::seconds(3 * SHIP_SECONDS as i64 + 5),
+        "{age}"
+    );
+}
+
+#[tokio::test]
+async fn writing_source_reports_pending_commits() {
+    let source = source().await;
+    let running = start(&source, &source.cfg, None, ShipLimits::default());
+    source.write(100).await;
+    eventually("a first archive", 60, async || source.accepted().len() == 1).await;
+    let writing_until = Instant::now() + Duration::from_secs(4 * SHIP_SECONDS);
+    let mut pending_seen = false;
+    while Instant::now() < writing_until && !pending_seen {
+        source.write(100).await;
+        pending_seen = running
+            .report()
+            .health
+            .is_some_and(|health| health.pending_commits);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    running.stop().await;
+    assert!(
+        pending_seen,
+        "no tick reported unarchived commits while writing"
+    );
+}
+
+#[tokio::test]
 async fn restart_mid_tick_keeps_contiguity() {
     let source = source().await;
     let running = start(&source, &source.cfg, None, ShipLimits::default());

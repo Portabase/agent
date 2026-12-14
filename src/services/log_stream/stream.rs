@@ -349,6 +349,14 @@ async fn cycle(
                 report.state = LogStreamState::Streaming;
                 report.error = None;
             });
+            let shipped_until = stream.cursor.as_ref().map(|cursor| cursor.position);
+            match ship::source_health(cfg, &facts, &spool, &mut client, shipped_until).await {
+                Ok(health) => update(report, |report| report.health = Some(health)),
+                Err(error) => warn!(
+                    "Log stream {}: could not read the source health: {error:#}",
+                    cfg.generated_id
+                ),
+            }
         }
         if let Some(error) = receiver_error {
             return Interruption::Receiver(error);
