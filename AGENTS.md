@@ -54,7 +54,7 @@ If the other repository is available in your workspace, make the matching change
 
 ## This repository: agent
 
-Stack: Rust 2024 edition (rust-version 1.94.1), tokio, async-trait. The agent binary targets Linux and runs in a container.
+Stack: Rust 2024 edition (rust-version 1.94.1), tokio, async-trait. The agent ships as a Docker image and as release binaries for Linux and Windows; in development it runs in a Linux container.
 
 ### Commands
 
