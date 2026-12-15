@@ -6,6 +6,8 @@ Thank you for considering contributing to **Portabase!** 🎉 Contributions help
 
 Please take a moment to review this guide. It will help you understand how to contribute effectively.
 
+Using an AI coding assistant? It reads [AGENTS.md](../AGENTS.md), which holds the same rules in a form written for it.
+
 ---
 
 ## Table of Contents
@@ -14,8 +16,9 @@ Please take a moment to review this guide. It will help you understand how to co
 2. [Reporting Issues](#reporting-issues)
 3. [Submitting Changes](#submitting-changes)
 4. [Code Style Guidelines](#code-style-guidelines)
-5. [Pull Request Process](#pull-request-process)
-6. [Community Guidelines](#community-guidelines)
+5. [E2E Tests](#e2e-tests)
+6. [Pull Request Process](#pull-request-process)
+7. [Community Guidelines](#community-guidelines)
 
 ---
 
@@ -26,16 +29,16 @@ Please take a moment to review this guide. It will help you understand how to co
 
 2. **Clone the repository**
    ```bash
-   git clone https://github.com/Portabase/agent-rust.git
+   git clone https://github.com/Portabase/agent.git
    ```
 
 3. **Set up the development environment**  
-   Follow the steps in the `README.md` to install dependencies and configure the project.
+   Follow https://portabase.io/docs/contributing#agent-development. `just up` starts the test databases and runs the agent in its dev container.
 
 4. **Create a branch**  
-   Use the feature branch to work on changes.
+   Branch from `dev`, prefixed with the change type (`feat/`, `fix/`, `docs/`…).
    ```bash
-   git checkout -b feature-<feature-name>
+   git switch -c feat/<short-name> dev
    ```
 
 ---
@@ -56,23 +59,19 @@ If you encounter a bug or have a suggestion for improvement, follow these steps:
 
 1. **Ensure your branch is up to date**
    ```bash
-   git pull origin main
+   git pull origin dev
    ```
 
-2. **Write meaningful commit messages**  
-   Follow this format:
+2. **Write Conventional Commits**  
+   One line, `type(scope): summary`, in the imperative. Release notes and version numbers are generated from them (`feat` → minor, `fix` → patch, `!` → major), so mark a commit as breaking only when it is.
    ```
-   [type] Summary of changes
-   ```
-   Example:
-   ```
-   feat: add user authentication
-   fix: resolve crash on login page
+   feat(storage): add SMB storage
+   fix(database): keep the backup method when editing a source
    ```
 
 3. **Push your branch**
    ```bash
-   git push origin feature-<feature-name>
+   git push origin feat/<short-name>
    ```
 
 4. **Open a Pull Request (PR)**  
@@ -82,18 +81,27 @@ If you encounter a bug or have a suggestion for improvement, follow these steps:
 
 ## Code Style Guidelines
 
-- Follow the [specific coding style guide] (e.g., Prettier, ESLint, PEP8).
-- Use meaningful variable names and include comments where necessary.
-- Tests before submitting your changes.
+- Run the tests: `just test` (full suite, as CI) or `cargo test -- --skip tests::domain --skip tests::storage` (fast, without database containers). Do not run the unfiltered `cargo test` outside the test container.
+- Reuse existing helpers, components and patterns before adding new ones, and keep the change as small as the fix allows.
+- Use descriptive names instead of explanatory comments; explain the why in the pull request.
+
+---
+
+## E2E Tests
+
+E2E tests live in a dedicated repository: [Portabase/e2e-tests](https://github.com/Portabase/e2e-tests).
+
+If your contribution needs corresponding end-to-end test coverage, add it there.
 
 ---
 
 ## Pull Request Process
 
-1. Ensure your code passes all tests and linters.
-2. Provide a clear description of what your PR does.
-3. Reference any related issues (e.g., `Closes #123`).
-4. Wait for a review from a maintainer.
+1. Open the pull request against `dev`.
+2. Ensure your code passes the checks listed in [Code Style Guidelines](#code-style-guidelines).
+3. Describe why, what changes, before / after, risk, and how you checked it. If the change needs work in another Portabase repository (agent, dashboard, CLI, documentation, e2e-tests), list it under "Cross-repo impact".
+4. Reference any related issues (e.g., `Closes #123`).
+5. Wait for a review from a maintainer.
 
 ---
 
