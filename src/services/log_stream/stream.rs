@@ -319,6 +319,7 @@ async fn cycle(
             };
             (outcome, receiver_error)
         };
+        refresh_health(cfg, &facts, &spool, &mut client, stream, report).await;
         let healthy = match outcome {
             Ok(ShipOutcome::Rejected(cursor)) => return Interruption::Rejected(cursor),
             Ok(ShipOutcome::Accepted { end }) => {
@@ -353,6 +354,24 @@ async fn cycle(
         if let Some(error) = receiver_error {
             return Interruption::Receiver(error);
         }
+    }
+}
+
+async fn refresh_health(
+    cfg: &DatabaseConfig,
+    facts: &StreamFacts,
+    spool: &Path,
+    client: &mut Option<Client>,
+    stream: &StreamState,
+    report: &Mutex<LogStreamReport>,
+) {
+    let shipped_until = stream.cursor.as_ref().map(|cursor| cursor.position);
+    match ship::source_health(cfg, facts, spool, client, shipped_until).await {
+        Ok(health) => update(report, |report| report.health = Some(health)),
+        Err(error) => warn!(
+            "Log stream {}: could not read the source health: {error:#}",
+            cfg.generated_id
+        ),
     }
 }
 

@@ -157,6 +157,7 @@ fn a_later_local_position_drops_the_dashboard_tail_hash() {
         lineage: Some("1:1".to_string()),
         error: None,
         gap: None,
+        health: None,
     };
     assert_eq!(
         later_cursor(Some(ping.clone()), Some(reported("200"))),
@@ -670,6 +671,7 @@ fn a_broken_stream_keeps_the_error_that_broke_it() {
             lineage: None,
             error: Some(error.to_string()),
             gap: None,
+            health: None,
         })
     };
 

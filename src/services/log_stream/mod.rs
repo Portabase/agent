@@ -163,6 +163,7 @@ impl LogStreamService {
             lineage: cursor.as_ref().map(|cursor| cursor.lineage.clone()),
             error: None,
             gap: None,
+            health: None,
         }));
         let cancel = CancellationToken::new();
         let handle = tokio::spawn({
@@ -230,11 +231,13 @@ impl LogStreamService {
                 lineage: None,
                 error: None,
                 gap: None,
+                health: None,
             });
         self.stopped.insert(
             generated_id.to_string(),
             LogStreamReport {
                 state: LogStreamState::Stopped,
+                health: None,
                 ..report
             },
         );
@@ -280,6 +283,7 @@ impl LogStreamService {
             lineage: last_report.and_then(|report| report.lineage),
             error: last_error,
             gap: None,
+            health: None,
         }));
         let handle = tokio::spawn({
             let generated_id = generated_id.to_string();
