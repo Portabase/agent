@@ -59,8 +59,9 @@ impl RestoreService {
         let status = response.status();
 
         if !status.is_success() {
-            logger.log("error", "Failed to download".to_string());
-            anyhow::bail!("download failed");
+            let failure = format!("HTTP {} from {}", status.as_u16(), url_authority(file_url));
+            logger.log("error", format!("Download failed: {failure}"));
+            anyhow::bail!(failure);
         }
 
         let filename_from_header = response
@@ -157,4 +158,16 @@ impl RestoreService {
 
         Ok(path)
     }
+}
+
+fn url_authority(file_url: &str) -> String {
+    Url::parse(file_url)
+        .ok()
+        .and_then(|url| {
+            url.host_str().map(|host| match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_string(),
+            })
+        })
+        .unwrap_or_else(|| "an unreadable URL".to_string())
 }

@@ -132,4 +132,7 @@ async fn a_restore_whose_download_fails_is_reported_as_failed_with_its_logs() {
         .collect();
 
     assert!(messages.iter().any(|message| message.starts_with("Download failed")));
+    let host = server.address().to_string();
+    assert!(messages.iter().any(|message| message.contains("HTTP 404") && message.contains(&host)));
+    assert!(messages.iter().all(|message| !message.contains("/backups/archive.tar.gz")));
 }
