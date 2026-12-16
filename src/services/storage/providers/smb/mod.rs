@@ -62,6 +62,7 @@ impl StorageProvider for SmbProvider {
         let remote_file_path = full_file_path(
             &full_file_name(encryption.is_some()),
             storage.folder_name.as_deref(),
+            storage.path_prefix.as_deref(),
         );
         let config = match write_config(&target.config_text) {
             Ok(config) => config,

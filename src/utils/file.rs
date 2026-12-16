@@ -55,8 +55,28 @@ pub fn folder_or_default(folder_name: Option<&str>) -> &str {
         .unwrap_or("backups")
 }
 
-pub fn full_file_path(file_name: &String, folder_name: Option<&str>) -> String {
-    format!("{}/{}/{}", folder_or_default(folder_name), chrono::Local::now().format("%Y-%m-%d"), file_name)
+fn is_valid_path_prefix(path_prefix: &str) -> bool {
+    let segments: Vec<&str> = path_prefix.split('/').collect();
+    segments.len() == 2
+        && segments.iter().all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|character| matches!(character, 'a'..='z' | '0'..='9' | '_' | '-'))
+        })
+}
+
+pub fn full_file_path(file_name: &String, folder_name: Option<&str>, path_prefix: Option<&str>) -> String {
+    let folder = folder_or_default(folder_name);
+    let date = chrono::Local::now().format("%Y-%m-%d");
+    match path_prefix {
+        Some(path_prefix) if is_valid_path_prefix(path_prefix) => format!("{}/{}/{}/{}", folder, path_prefix, date, file_name),
+        Some(path_prefix) => {
+            tracing::warn!("Ignoring invalid storage path prefix {:?}, writing to the default path", path_prefix);
+            format!("{}/{}/{}", folder, date, file_name)
+        }
+        None => format!("{}/{}/{}", folder, date, file_name),
+    }
 }
 
 const CHUNK_SIZE: usize = 16 * 1024 * 1024;

@@ -60,7 +60,7 @@ impl StorageProvider for WebDavProvider {
             Err(e) => return failed(&storage_id, e, Some(total_size)),
         };
         let file_name = full_file_name(encrypted);
-        let remote_file_path = full_file_path(&file_name, storage.folder_name.as_deref());
+        let remote_file_path = full_file_path(&file_name, storage.folder_name.as_deref(), storage.path_prefix.as_deref());
         let config_file = match write_config(&target.config_text) {
             Ok(file) => file,
             Err(e) => return failed(&storage_id, e, Some(total_size)),

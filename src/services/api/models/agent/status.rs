@@ -28,6 +28,8 @@ pub struct DatabaseStorage {
     pub provider: String,
     #[serde(default, rename = "folderName")]
     pub folder_name: Option<String>,
+    #[serde(default, rename = "pathPrefix", skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

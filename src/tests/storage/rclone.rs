@@ -202,7 +202,7 @@ fn remote_target_handles_an_empty_remote_path() {
 
 #[test]
 fn an_empty_remote_path_falls_back_to_the_global_backup_folder() {
-    let remote_file_path = full_file_path(&"x.tar.gz".to_string(), None);
+    let remote_file_path = full_file_path(&"x.tar.gz".to_string(), None, None);
     assert!(remote_file_path.starts_with("backups/"));
 
     assert_eq!(

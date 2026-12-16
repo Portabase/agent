@@ -3,7 +3,7 @@ use serde_json::json;
 use crate::services::api::endpoints::agent::backup::{BackupUpdateRequest, LogBase, PhysicalOutcome};
 use crate::services::api::models::agent::backup::{BackupResponse, BackupUploadResponse};
 use crate::services::api::models::agent::restore::ResultRestoreResponse;
-use crate::services::api::models::agent::status::{DatabaseStatus, PingResult, RestoreInfo};
+use crate::services::api::models::agent::status::{DatabaseStatus, DatabaseStorage, PingResult, RestoreInfo};
 
 #[test]
 fn backup_response_deserializes_nested_backup_id() {
@@ -681,4 +681,13 @@ fn report_health_serialises_camel_case() {
         serde_json::to_value(without_slot).unwrap(),
         json!({"checkedAt": "2026-12-14T17:31:23Z", "pendingCommits": true})
     );
+}
+
+#[test]
+fn database_storage_reads_an_optional_path_prefix() {
+    let with_prefix: DatabaseStorage = serde_json::from_value(json!({"id": "s", "provider": "s3", "folderName": "backups", "pathPrefix": "acme/orders-1a2b3c4d", "config": {}})).unwrap();
+    assert_eq!(with_prefix.path_prefix.as_deref(), Some("acme/orders-1a2b3c4d"));
+    let without_prefix: DatabaseStorage = serde_json::from_value(json!({"id": "s", "provider": "s3", "config": {}})).unwrap();
+    assert_eq!(without_prefix.path_prefix, None);
+    assert!(!serde_json::to_string(&without_prefix).unwrap().contains("pathPrefix"));
 }
