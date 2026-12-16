@@ -74,7 +74,7 @@ impl StorageProvider for SftpProvider {
         };
 
         let file_name = full_file_name(encrypt);
-        let remote_file_path = full_file_path(&file_name, storage.folder_name.as_deref());
+        let remote_file_path = full_file_path(&file_name, storage.folder_name.as_deref(), storage.path_prefix.as_deref());
 
         let config_file = match write_config(&target.config_text) {
             Ok(f) => f,
