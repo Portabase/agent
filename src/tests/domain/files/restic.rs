@@ -153,12 +153,16 @@ fn a_local_channel_opens_the_dashboard_rest_repository() {
     use crate::utils::edge_key::EdgeKey;
     let storage: DatabaseStorage =
         serde_json::from_value(json!({ "id": "storage-1", "provider": "local", "config": {} })).unwrap();
-    let edge_key = EdgeKey {
-        server_url: "http://dash:8887/".into(),
-        agent_id: "agent-1".into(),
-        master_key_b64: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".into(),
+    let ctx = crate::core::context::Context {
+        edge_key: EdgeKey {
+            server_url: "http://dash:8887/".into(),
+            agent_id: "agent-1".into(),
+            master_key_b64: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".into(),
+        },
+        api: crate::services::api::ApiClient::new(String::new()),
+        backup_keys: Default::default(),
     };
-    let repo = ResticRepo::open(&storage, "g1", &edge_key).unwrap();
+    let repo = ResticRepo::open(&storage, "g1", &ctx).unwrap();
     assert_eq!(repo.repository(), "rest:http://dash:8887/storage/restic/g1/");
     assert!(repo.is_append_only());
 }
@@ -363,4 +367,66 @@ async fn an_unusable_cache_dir_runs_restic_without_cache() {
     let config = format!("[pb]\ntype = alias\nremote = {}\n", dir.display());
     let repo = ResticRepo::new(&config, "pb", "", "backups", &cfg.generated_id, "test-password", blocker.path().join("cache")).unwrap();
     snapshot(&repo, &cfg, "bs-1", &JobLogger::new()).await.unwrap();
+}
+
+fn local_repo_with_password(dir: &Path, generated_id: &str, password: &str) -> ResticRepo {
+    fs::create_dir_all(dir).unwrap();
+    let config = format!("[pb]\ntype = alias\nremote = {}\n", dir.display());
+    ResticRepo::new(&config, "pb", "", "backups", generated_id, password, dir.join("cache")).unwrap()
+}
+
+#[tokio::test]
+async fn unlock_adds_the_backup_password_from_an_older_one() {
+    let tmp = TempDir::new().unwrap();
+    let logger = JobLogger::new();
+    local_repo_with_password(tmp.path(), "g-unlock", "old-password").ensure_initialized(&logger).await.unwrap();
+
+    let mut repo = local_repo_with_password(tmp.path(), "g-unlock", "backup-password");
+    repo.unlock(&strings(&["wrong-password", "old-password"]), &logger).await.unwrap();
+
+    assert_eq!(repo.run(["cat", "config"], &logger).await.unwrap().code, 0);
+    let reopened = local_repo_with_password(tmp.path(), "g-unlock", "backup-password");
+    assert_eq!(reopened.run(["cat", "config"], &logger).await.unwrap().code, 0);
+}
+
+#[tokio::test]
+async fn unlock_without_a_matching_password_reports_wrong_password() {
+    let tmp = TempDir::new().unwrap();
+    let logger = JobLogger::new();
+    local_repo_with_password(tmp.path(), "g-locked", "old-password").ensure_initialized(&logger).await.unwrap();
+
+    let mut repo = local_repo_with_password(tmp.path(), "g-locked", "backup-password");
+    let error = repo.unlock(&strings(&["wrong-password"]), &logger).await.unwrap_err();
+    assert!(error.to_string().contains("wrong repository password"));
+}
+
+#[tokio::test]
+async fn unlock_on_a_missing_repository_does_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let logger = JobLogger::new();
+    let mut repo = local_repo_with_password(tmp.path(), "g-new", "backup-password");
+    repo.unlock(&strings(&["old-password"]), &logger).await.unwrap();
+    assert_eq!(repo.run(["cat", "config"], &logger).await.unwrap().code, 10);
+}
+
+#[test]
+fn fallback_passwords_start_with_the_edge_key_password() {
+    use crate::core::context::Context;
+    use crate::domain::files::restic::password::derive_password;
+    use crate::domain::files::restic::repo::fallback_passwords;
+    use crate::services::api::ApiClient;
+    use crate::utils::edge_key::{BackupKeys, EdgeKey};
+
+    let edge = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    let ctx = Context {
+        edge_key: EdgeKey { server_url: String::new(), agent_id: "agent-1".into(), master_key_b64: edge.into() },
+        api: ApiClient::new(String::new()),
+        backup_keys: Default::default(),
+    };
+    assert!(fallback_passwords(&ctx, "g1").unwrap().is_empty());
+    ctx.backup_keys.write().unwrap().insert(
+        "g1".into(),
+        BackupKeys { backup_key_b64: "ZGI=".into(), restic_fallback: strings(&["aa"]) },
+    );
+    assert_eq!(fallback_passwords(&ctx, "g1").unwrap(), vec![derive_password(edge, "g1").unwrap(), "aa".to_string()]);
 }

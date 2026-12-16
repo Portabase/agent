@@ -1,3 +1,4 @@
+use crate::utils::edge_key::EncryptionKey;
 pub mod helpers;
 pub(crate) mod models;
 
@@ -21,11 +22,11 @@ pub struct AzureBlobProvider {}
 impl StorageProvider for AzureBlobProvider {
     async fn upload(
         &self,
-        ctx: Arc<Context>,
+        _ctx: Arc<Context>,
         result: BackupResult,
         _method: BackupMethod,
         storage: &DatabaseStorage,
-        encrypt: Option<bool>,
+        encryption: Option<EncryptionKey>,
         _backup_storage_id: &str,
     ) -> UploadResult {
         let Some(file_path) = result.backup_file else {
@@ -52,9 +53,9 @@ impl StorageProvider for AzureBlobProvider {
             }
         };
 
-        let encrypt = encrypt.unwrap_or(false);
+        let encrypt = encryption.is_some();
 
-        let upload = match build_stream(&file_path, encrypt, &ctx.edge_key.master_key_b64).await {
+        let upload = match build_stream(&file_path, encryption.as_ref()).await {
             Ok(u) => u,
             Err(e) => {
                 error!("Stream build failed: {}", e);
@@ -95,7 +96,7 @@ impl StorageProvider for AzureBlobProvider {
         };
 
         let file_name = full_file_name(encrypt);
-        let remote_file_path = full_file_path(&file_name, storage.folder_name.as_deref());
+        let remote_file_path = full_file_path(&file_name, storage.folder_name.as_deref(), storage.path_prefix.as_deref());
         info!(
             "Starting block upload to azure blob {}/{}",
             config.container_name, remote_file_path

@@ -1,6 +1,8 @@
 use crate::services::api::ApiClient;
 use crate::settings::CONFIG;
-use crate::utils::edge_key::{EdgeKey, EdgeKeyError, decode_edge_key};
+use crate::utils::edge_key::{BackupKeys, EdgeKey, EdgeKeyError, EncryptionKey, decode_edge_key};
+use std::collections::HashMap;
+use std::sync::RwLock;
 use tracing::{debug, error, info};
 
 #[derive(Debug)]
@@ -8,6 +10,7 @@ pub struct Context {
     #[allow(dead_code)]
     pub edge_key: EdgeKey,
     pub api: ApiClient,
+    pub backup_keys: RwLock<HashMap<String, BackupKeys>>,
 }
 
 impl Context {
@@ -43,6 +46,18 @@ impl Context {
         Context {
             edge_key: edge_key,
             api: api_client,
+            backup_keys: RwLock::default(),
+        }
+    }
+
+    pub fn backup_keys_for(&self, generated_id: &str) -> Option<BackupKeys> {
+        self.backup_keys.read().ok()?.get(generated_id).cloned()
+    }
+
+    pub fn encryption_key_for(&self, generated_id: &str) -> EncryptionKey {
+        match self.backup_keys_for(generated_id) {
+            Some(keys) => EncryptionKey { key_b64: keys.backup_key_b64, kid: Some(format!("db:{generated_id}")) },
+            None => EncryptionKey { key_b64: self.edge_key.master_key_b64.clone(), kid: None },
         }
     }
 }

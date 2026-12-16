@@ -1,3 +1,4 @@
+use crate::utils::edge_key::EncryptionKey;
 pub mod helpers;
 pub mod models;
 
@@ -31,11 +32,11 @@ fn failed(storage_id: &str, error: impl ToString, total_size: Option<u64>) -> Up
 impl StorageProvider for WebDavProvider {
     async fn upload(
         &self,
-        ctx: Arc<Context>,
+        _ctx: Arc<Context>,
         result: BackupResult,
         _method: BackupMethod,
         storage: &DatabaseStorage,
-        encrypt: Option<bool>,
+        encryption: Option<EncryptionKey>,
         _backup_storage_id: &str,
     ) -> UploadResult {
         let storage_id = storage.id.clone();
@@ -53,13 +54,13 @@ impl StorageProvider for WebDavProvider {
                 return failed(&storage_id, format!("{e:#}"), Some(total_size));
             }
         };
-        let encrypted = encrypt.unwrap_or(false);
-        let upload = match build_stream(&file_path, encrypted, &ctx.edge_key.master_key_b64).await {
+        let encrypted = encryption.is_some();
+        let upload = match build_stream(&file_path, encryption.as_ref()).await {
             Ok(upload) => upload,
             Err(e) => return failed(&storage_id, e, Some(total_size)),
         };
         let file_name = full_file_name(encrypted);
-        let remote_file_path = full_file_path(&file_name, storage.folder_name.as_deref());
+        let remote_file_path = full_file_path(&file_name, storage.folder_name.as_deref(), storage.path_prefix.as_deref());
         let config_file = match write_config(&target.config_text) {
             Ok(file) => file,
             Err(e) => return failed(&storage_id, e, Some(total_size)),

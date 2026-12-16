@@ -1,10 +1,12 @@
 mod backup;
 mod database;
 mod physical;
+mod pitr;
 mod restore;
 
 use crate::services::config::{DatabaseConfig, DbType};
 use std::collections::HashMap;
+use testcontainers::core::IntoContainerPort;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::postgres::Postgres;
@@ -27,11 +29,31 @@ async fn start_physical_cluster(
     tag: &str,
     summarize: bool,
 ) -> (ContainerAsync<Postgres>, DatabaseConfig) {
-    let mut server_settings = vec!["-c", "fsync=off"];
+    start_physical_cluster_with(tag, summarize, &[]).await
+}
+
+async fn start_physical_cluster_with(
+    tag: &str,
+    summarize: bool,
+    extra_settings: &[(&str, &str)],
+) -> (ContainerAsync<Postgres>, DatabaseConfig) {
+    start_physical_cluster_at(tag, summarize, extra_settings, None).await
+}
+
+async fn start_physical_cluster_at(
+    tag: &str,
+    summarize: bool,
+    extra_settings: &[(&str, &str)],
+    host_port: Option<u16>,
+) -> (ContainerAsync<Postgres>, DatabaseConfig) {
+    let mut server_settings = vec!["-c".to_string(), "fsync=off".to_string()];
     if summarize && tag.parse::<u32>().is_ok_and(|major| major >= 17) {
-        server_settings.extend(["-c", "summarize_wal=on"]);
+        server_settings.extend(["-c".to_string(), "summarize_wal=on".to_string()]);
     }
-    let container = Postgres::default()
+    for (name, value) in extra_settings {
+        server_settings.extend(["-c".to_string(), format!("{name}={value}")]);
+    }
+    let request = Postgres::default()
         .with_env_var("POSTGRES_USER", "testuser")
         .with_env_var("POSTGRES_PASSWORD", "changeme")
         .with_copy_to(
@@ -39,10 +61,12 @@ async fn start_physical_cluster(
             b"echo 'host replication all all scram-sha-256' >> \"$PGDATA/pg_hba.conf\"\n".to_vec(),
         )
         .with_tag(tag)
-        .with_cmd(server_settings)
-        .start()
-        .await
-        .unwrap();
+        .with_cmd(server_settings);
+    let request = match host_port {
+        Some(port) => request.with_mapped_port(port, 5432.tcp()),
+        None => request,
+    };
+    let container = request.start().await.unwrap();
     let config = cluster_config(&container, "testuser").await;
     (container, config)
 }

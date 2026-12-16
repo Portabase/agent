@@ -2,7 +2,7 @@ use crate::core::context::Context;
 use crate::services::api::ApiClient;
 use crate::services::config::ConfigService;
 use crate::services::config::{DatabasesConfig, InputDatabaseConfig, build_config, files_method};
-use crate::services::config::{cluster_method, full_every_days, validate_cluster_options};
+use crate::services::config::{cluster_method, full_every_days, log_ship_seconds, pitr_enabled, validate_cluster_options};
 use crate::utils::edge_key::EdgeKey;
 use std::collections::HashMap;
 use std::io::Write;
@@ -17,6 +17,7 @@ fn test_context() -> Arc<Context> {
             master_key_b64: String::new(),
         },
         api: ApiClient::new(String::new()),
+        backup_keys: Default::default(),
     })
 }
 
@@ -305,10 +306,10 @@ fn build_config_applies_type_defaults() {
 fn build_config_rejects_missing_required_field() {
     let input: InputDatabaseConfig = serde_json::from_str(
         r#"{
-            "name": "pg",
-            "type": "postgresql",
-            "username": "postgres",
-            "port": 5432,
+            "name": "mysql",
+            "type": "mysql",
+            "username": "root",
+            "port": 3306,
             "host": "localhost",
             "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681"
         }"#,
@@ -317,6 +318,75 @@ fn build_config_rejects_missing_required_field() {
 
     let err = build_config(input).unwrap_err();
     assert!(err.contains("password"), "unexpected error: {err}");
+}
+
+#[test]
+fn build_config_db2_needs_only_the_database() {
+    let input: InputDatabaseConfig = serde_json::from_str(
+        r#"{
+            "name": "db2",
+            "type": "db2",
+            "database": "TESTDB",
+            "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681",
+            "options": {"instance": "db2inst1"}
+        }"#,
+    )
+    .unwrap();
+    let cfg = build_config(input).unwrap();
+    assert_eq!(cfg.db_type.as_str(), "db2");
+    assert_eq!(cfg.database, "TESTDB");
+
+    let missing_database: InputDatabaseConfig = serde_json::from_str(
+        r#"{"name": "db2", "type": "db2", "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681"}"#,
+    )
+    .unwrap();
+    assert!(build_config(missing_database).unwrap_err().contains("database"));
+}
+
+#[test]
+fn build_config_supabase_defaults_to_the_postgres_database_and_needs_a_password() {
+    let input: InputDatabaseConfig = serde_json::from_str(
+        r#"{
+            "name": "supabase",
+            "type": "supabase",
+            "username": "postgres.abcdefghijklmnop",
+            "password": "secret",
+            "host": "aws-0-eu-west-3.pooler.supabase.com",
+            "port": 5432,
+            "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681"
+        }"#,
+    )
+    .unwrap();
+    let cfg = build_config(input).unwrap();
+    assert_eq!(cfg.db_type.as_str(), "supabase");
+    assert_eq!(cfg.database, "postgres");
+
+    let without_password: InputDatabaseConfig = serde_json::from_str(
+        r#"{"name": "supabase", "type": "supabase", "username": "postgres", "host": "db", "port": 5432, "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681"}"#,
+    )
+    .unwrap();
+    assert!(build_config(without_password).unwrap_err().contains("password"));
+}
+
+#[test]
+fn build_config_allows_postgres_without_password() {
+    let input: InputDatabaseConfig = serde_json::from_str(
+        r#"{
+            "name": "pg",
+            "type": "postgresql",
+            "username": "certuser",
+            "database": "app",
+            "port": 5432,
+            "host": "localhost",
+            "generated_id": "16678159-ff7e-4c97-8c83-0adeff214681",
+            "options": {"ssl_mode": "verify-full", "ssl_root_cert": "/certs/ca.crt", "ssl_cert": "/certs/client.crt", "ssl_key": "/certs/client.key"}
+        }"#,
+    )
+    .unwrap();
+
+    let cfg = build_config(input).unwrap();
+    assert_eq!(cfg.password, "");
+    assert_eq!(cfg.options["ssl_mode"], "verify-full");
 }
 
 #[test]
@@ -480,7 +550,7 @@ fn full_every_days_defaults_to_seven() {
 #[test]
 fn validate_cluster_options_rejects_unknown_method() {
     let options = options_map(r#"{ "method": "incremental" }"#);
-    let message = validate_cluster_options("x", Some(&options)).unwrap_err();
+    let message = validate_cluster_options("postgresql-cluster", "x", Some(&options)).unwrap_err();
     assert!(
         message.contains(r#"Unknown method "incremental" for postgresql-cluster source 'x' (expected archive or physical)"#),
         "{message}"
@@ -491,14 +561,46 @@ fn validate_cluster_options_rejects_unknown_method() {
 fn validate_cluster_options_rejects_bad_full_every_days() {
     for value in ["0", "-1", r#""7""#] {
         let options = options_map(&format!(r#"{{ "full_every_days": {value} }}"#));
-        let message = validate_cluster_options("x", Some(&options)).unwrap_err();
+        let message = validate_cluster_options("postgresql-cluster", "x", Some(&options)).unwrap_err();
         assert!(message.contains("Invalid full_every_days"), "{value}: {message}");
     }
-    assert!(validate_cluster_options("x", None).is_ok());
+    assert!(validate_cluster_options("postgresql-cluster", "x", None).is_ok());
 }
 
 #[test]
 fn cluster_source_with_bad_method_is_refused_by_build_config() {
     let message = build_config(cluster_input(r#", "options": { "method": "incremental" }"#)).unwrap_err();
     assert!(message.contains("Unknown method"), "{message}");
+}
+
+fn cluster_cfg(options: serde_json::Value) -> crate::services::config::DatabaseConfig {
+    build_config(cluster_input(&format!(r#", "options": {options}"#))).unwrap()
+}
+
+#[test]
+fn pitr_options_are_validated() {
+    let opts = |value: serde_json::Value| value.as_object().unwrap().clone().into_iter().collect::<HashMap<_, _>>();
+    use serde_json::json;
+    assert!(validate_cluster_options("postgresql-cluster", "db", Some(&opts(json!({"method": "physical", "pitr": true, "log_ship_seconds": 60})))).is_ok());
+    assert_eq!(
+        validate_cluster_options("postgresql-cluster", "db", Some(&opts(json!({"pitr": true})))).unwrap_err(),
+        "pitr needs method physical for postgresql-cluster source 'db'"
+    );
+    assert_eq!(
+        validate_cluster_options("db2", "db", Some(&opts(json!({"method": "physical", "pitr": true})))).unwrap_err(),
+        "pitr is only available for postgresql-cluster sources ('db')"
+    );
+    assert!(validate_cluster_options("postgresql-cluster", "db", Some(&opts(json!({"method": "physical", "pitr": "yes"})))).is_err());
+    for seconds in [9, 3601] {
+        assert!(validate_cluster_options("postgresql-cluster", "db", Some(&opts(json!({"method": "physical", "log_ship_seconds": seconds})))).is_err());
+    }
+}
+
+#[test]
+fn pitr_defaults() {
+    use serde_json::json;
+    assert!(!pitr_enabled(&cluster_cfg(json!({"method": "physical"}))));
+    assert!(pitr_enabled(&cluster_cfg(json!({"method": "physical", "pitr": true}))));
+    assert_eq!(log_ship_seconds(&cluster_cfg(json!({"method": "physical"}))), 60);
+    assert_eq!(log_ship_seconds(&cluster_cfg(json!({"method": "physical", "log_ship_seconds": 30}))), 30);
 }

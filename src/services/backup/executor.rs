@@ -52,7 +52,7 @@ impl BackupService {
             logger.log("warn", format!("The {engine} method only applies to files sources; making an archive"));
         }
 
-        if matches!(db_cfg.db_type, DbType::PostgresqlCluster) && engine == "physical" {
+        if matches!(db_cfg.db_type, DbType::PostgresqlCluster | DbType::Db2) && engine == "physical" {
             return self
                 .execute_physical_backup(generated_id, db_cfg, storages, encrypt, backup, method, logger, start)
                 .await;

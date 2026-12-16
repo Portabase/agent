@@ -169,6 +169,7 @@ async fn local_sync_mirrors_through_the_webdav_server() {
             master_key_b64: MASTER_KEY_B64.into(),
         },
         api: ApiClient::new(api.uri()),
+        backup_keys: Default::default(),
     };
     let storage: DatabaseStorage =
         serde_json::from_value(json!({ "id": "ch-local", "provider": "local", "folderName": "backups", "config": {} })).unwrap();

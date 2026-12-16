@@ -80,7 +80,7 @@ async fn encrypted_dump_uploaded_to_drive_decrypts_back() {
         .map(|index| (index % 253) as u8)
         .collect();
     std::fs::write(&dump_path, &plaintext).unwrap();
-    let upload = build_stream(&dump_path, true, &MASTER_KEY_B64.to_string())
+    let upload = build_stream(&dump_path, Some(&crate::utils::edge_key::EncryptionKey { key_b64: MASTER_KEY_B64.to_string(), kid: None }))
         .await
         .unwrap();
 
@@ -358,6 +358,46 @@ async fn concurrent_create_converges_on_the_oldest_folder() {
         .await
         .unwrap();
     assert_eq!(id, "theirs");
+}
+
+struct FakeDriveFolders(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl wiremock::Respond for FakeDriveFolders {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let mut folders = self.0.lock().unwrap();
+        if request.method == wiremock::http::Method::POST {
+            let id = format!("folder-{}", folders.len());
+            folders.push(id.clone());
+            return ResponseTemplate::new(200).set_body_string(format!(r#"{{"id":"{id}"}}"#));
+        }
+        let files: Vec<String> = folders
+            .iter()
+            .map(|id| format!(r#"{{"id":"{id}","createdTime":"2026-12-02T00:00:00Z"}}"#))
+            .collect();
+        ResponseTemplate::new(200)
+            .set_body_string(format!(r#"{{"files":[{}]}}"#, files.join(",")))
+            .set_delay(Duration::from_millis(200))
+    }
+}
+
+#[tokio::test]
+async fn concurrent_backups_create_a_single_folder() {
+    let server = MockServer::start().await;
+    let folders = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(path("/files"))
+        .respond_with(FakeDriveFolders(folders.clone()))
+        .mount(&server)
+        .await;
+
+    let client = Client::new();
+    let api_base = server.uri();
+    let (first, second) = tokio::join!(
+        ensure_folder_path_at(&client, &api_base, "t", "root", &["backups"]),
+        ensure_folder_path_at(&client, &api_base, "t", "root", &["backups"]),
+    );
+
+    assert_eq!(folders.lock().unwrap().len(), 1);
+    assert_eq!(first.unwrap(), second.unwrap());
 }
 
 const RATE_LIMIT_403: &str = r#"{"error":{"code":403,"message":"Rate Limit Exceeded","errors":[{"domain":"usageLimits","reason":"rateLimitExceeded","message":"Rate Limit Exceeded"}]}}"#;

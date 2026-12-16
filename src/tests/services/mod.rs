@@ -1,5 +1,5 @@
 mod api_client_tests;
-mod api_models_tests;
+pub(crate) mod api_models_tests;
 mod backup_dispatcher_tests;
 mod backup_runner_tests;
 pub(crate) mod backup_uploader_tests;
@@ -8,3 +8,4 @@ mod cron_tests;
 mod dashboard_config_tests;
 pub(crate) mod local_storage_tests;
 mod restore_downloader_tests;
+mod restore_key_tests;

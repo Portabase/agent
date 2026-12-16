@@ -60,6 +60,19 @@ fn manifest_round_trips() {
 }
 
 #[test]
+fn wal_range_reads_manifest() {
+    let raw = br#"{"System-Identifier": 1, "WAL-Ranges": [{"Timeline": 1, "Start-LSN": "0/1000028", "End-LSN": "0/1000100"}, {"Timeline": 1, "Start-LSN": "0/2000028", "End-LSN": "0/2000100"}]}"#;
+    assert_eq!(manifest::wal_range(raw).unwrap(), (1, 0x2000028, 0x2000100));
+    assert!(manifest::wal_range(br#"{"WAL-Ranges": []}"#).is_err());
+    assert!(manifest::wal_range(b"not json").is_err());
+    let overflowing = br#"{"WAL-Ranges": [{"Timeline": 4294967296, "Start-LSN": "0/1000028", "End-LSN": "0/1000100"}]}"#;
+    assert_eq!(
+        manifest::wal_range(overflowing).unwrap_err().to_string(),
+        "WAL range Timeline is out of range"
+    );
+}
+
+#[test]
 fn system_identifier_reads_pg17_manifest() {
     let raw = manifest_fixture(7311234567890123456);
     assert_eq!(manifest::system_identifier(&raw), Some(7311234567890123456));
@@ -218,7 +231,7 @@ fn incremental_decision(parent_manifest: &[u8]) -> Decision {
     }
 }
 
-fn log_messages(logger: Arc<JobLogger>) -> Vec<String> {
+pub(super) fn log_messages(logger: Arc<JobLogger>) -> Vec<String> {
     Arc::try_unwrap(logger)
         .unwrap()
         .into_entries()
@@ -517,7 +530,7 @@ fn compression_falls_back_on_any_failure() {
 
 const RESTORE_PATH_REFUSAL: &str = "RESTORE_PATH is not set or not writable; a physical restore needs a folder shared with the host (see https://portabase.io/docs/agent/db/postgresql#physical-incremental-backups)";
 
-fn api_context(server: &MockServer, master_key_b64: String) -> Arc<Context> {
+pub(super) fn api_context(server: &MockServer, master_key_b64: String) -> Arc<Context> {
     Arc::new(Context {
         edge_key: EdgeKey {
             server_url: server.uri(),
@@ -525,6 +538,7 @@ fn api_context(server: &MockServer, master_key_b64: String) -> Arc<Context> {
             master_key_b64,
         },
         api: ApiClient::new(server.uri()),
+        backup_keys: Default::default(),
     })
 }
 
@@ -581,8 +595,10 @@ async fn restore_refuses_without_restore_path() {
     let files = vec![RestoreFile {
         url: format!("{}/never/{GENERATED_ID}.tar.gz", server.uri()),
         size: None,
+        key_ciphertext: None,
+        key_b64: None,
     }];
-    service.execute_physical_restore(cfg, files).await.unwrap();
+    service.execute_physical_restore(cfg, files, None).await.unwrap();
 
     let requests = server.received_requests().await.unwrap();
     let report: Value = requests
@@ -704,7 +720,7 @@ async fn backup_chain(cfg: &DatabaseConfig) -> (Vec<PathBuf>, Vec<TempDir>) {
 }
 
 /// Where the official postgres image expects the restored directory (18+ keeps PGDATA at <major>/docker).
-async fn image_mount(restored: &RestoredCluster) -> (String, String) {
+pub(super) async fn image_mount(restored: &RestoredCluster) -> (String, String) {
     if restored.major >= 18 {
         let volume = restored.data_dir.parent().and_then(Path::parent).unwrap();
         (host_path(volume).await, "/var/lib/postgresql".to_string())
@@ -837,7 +853,7 @@ async fn encrypted_chain_restores() {
     let server = MockServer::start().await;
     let mut files = Vec::new();
     for (index, bundle) in bundles[..2].iter().enumerate() {
-        let encrypted = encrypt_file_stream_gcm(bundle.clone(), master_key_b64.clone())
+        let encrypted = encrypt_file_stream_gcm(bundle.clone(), crate::utils::edge_key::EncryptionKey { key_b64: master_key_b64.clone(), kid: None })
             .await
             .unwrap()
             .map(|chunk| chunk.unwrap().to_vec())
@@ -854,6 +870,8 @@ async fn encrypted_chain_restores() {
         files.push(RestoreFile {
             url: format!("{}{file_path}", server.uri()),
             size: Some(encrypted.len().to_string()),
+            key_ciphertext: None,
+            key_b64: None,
         });
     }
 
@@ -861,7 +879,7 @@ async fn encrypted_chain_restores() {
     let restore_root = shared_tempdir("pg-restore-");
     let logger = Arc::new(JobLogger::new());
     let restored = service
-        .rebuild_chain(files, restore_root.path(), GENERATED_ID, logger.clone())
+        .rebuild_chain(files, restore_root.path(), GENERATED_ID, None, logger.clone())
         .await
         .unwrap();
     assert_eq!(std::fs::read_dir(restore_root.path()).unwrap().count(), 1);

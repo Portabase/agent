@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum DbType {
     Mysql,
@@ -18,6 +18,8 @@ pub enum DbType {
     #[serde(rename = "docker-volume")]
     DockerVolume,
     Files,
+    Db2,
+    Supabase,
 }
 
 impl DbType {
@@ -34,13 +36,15 @@ impl DbType {
             DbType::Firebird => "firebird",
             DbType::Mssql => "mssql",
             DbType::DockerVolume => "docker-volume",
+            DbType::Db2 => "db2",
+            DbType::Supabase => "supabase",
             DbType::Files => "files",
         }
     }
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct DatabaseConfig {
     pub name: String,
     pub database: String,

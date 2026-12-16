@@ -14,7 +14,8 @@ impl RestoreService {
         downloaded_file: PathBuf,
         tmp_path: &Path,
         db_type: &DbType,
-        logger: Arc<JobLogger>
+        logger: Arc<JobLogger>,
+        decryption_key: Option<String>,
     ) -> Result<PathBuf> {
         logger.log("info", "Start preparing backup archive".to_string());
 
@@ -47,7 +48,7 @@ impl RestoreService {
             if let Err(e) = decrypt_file_stream_gcm(
                 downloaded_file,
                 decrypted.clone(),
-                self.ctx.edge_key.master_key_b64.clone(),
+                decryption_key.unwrap_or_else(|| self.ctx.edge_key.master_key_b64.clone()),
             )
             .await
             {

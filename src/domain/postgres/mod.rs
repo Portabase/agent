@@ -6,5 +6,6 @@ pub mod database;
 pub(crate) mod format;
 mod ping;
 pub(crate) mod restore;
+pub(crate) mod tls;
 
 pub use connection::{detect_format_from_file, detect_format_from_size};

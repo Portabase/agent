@@ -27,9 +27,11 @@ impl BackupService {
         }
 
         let ctx = self.ctx.clone();
+        let encryption = encrypt.then(|| ctx.encryption_key_for(&result.generated_id));
 
         let futures = storages.into_iter().map(|storage| {
             let ctx_clone = ctx.clone();
+            let encryption = encryption.clone();
             let result_clone = result.clone();
             let provider = storage::get_provider(&storage);
             let logger_clone = Arc::clone(&logger);
@@ -124,7 +126,7 @@ impl BackupService {
                                     result_clone.clone(),
                                     method,
                                     &storage,
-                                    Some(encrypt),
+                                    encryption.clone(),
                                     &backup_storage_id,
                                 )
                                 .await;
@@ -158,6 +160,7 @@ impl BackupService {
                             String::new(),
                             0u64,
                             backup_id,
+                            None,
                         )
                         .await
                     {
@@ -208,6 +211,7 @@ impl BackupService {
                         remote_path,
                         total_size,
                         backup_id,
+                        encryption.as_ref().and_then(|key| key.kid.clone()),
                     )
                     .await
                 {

@@ -3,6 +3,7 @@ pub mod backup;
 pub mod config;
 pub mod cron;
 pub mod dashboard_config;
+pub mod log_stream;
 pub mod restore;
 pub mod status;
 pub mod storage;

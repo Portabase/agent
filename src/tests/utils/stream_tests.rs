@@ -14,7 +14,7 @@ async fn build_stream_without_encryption_yields_original_bytes() -> Result<()> {
     let content = b"plain upload stream";
     fs::write(&file_path, content).await?;
 
-    let mut upload_stream = build_stream(&file_path, false, &String::new())
+    let mut upload_stream = build_stream(&file_path, None)
         .await?
         .stream;
     let mut collected = Vec::new();
@@ -38,7 +38,7 @@ async fn build_stream_with_encryption_produces_decryptable_content() -> Result<(
     fs::write(&input_path, content).await?;
 
     let key = general_purpose::STANDARD.encode([5u8; 32]);
-    let mut upload_stream = build_stream(&input_path, true, &key).await?.stream;
+    let mut upload_stream = build_stream(&input_path, Some(&crate::utils::edge_key::EncryptionKey { key_b64: key.clone(), kid: None })).await?.stream;
     let mut encrypted_bytes = Vec::new();
 
     while let Some(chunk) = upload_stream.next().await {

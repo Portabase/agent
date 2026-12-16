@@ -2,7 +2,7 @@ use super::models::RestoreResult;
 use super::service::RestoreService;
 use crate::services::api::models::agent::status::DatabaseStorage;
 use crate::services::backup::logger::JobLogger;
-use crate::domain::files::restic::repo::ResticRepo;
+use crate::domain::files::restic::repo::{ResticRepo, fallback_passwords};
 use crate::domain::files::restic::restore::restore;
 use crate::services::config::{DatabaseConfig, DbType};
 use crate::utils::locks::{DbOpLock, FileLock};
@@ -17,6 +17,7 @@ impl RestoreService {
         cfg: DatabaseConfig,
         file_url: String,
         expected_size: Option<String>,
+        decryption_key: Option<String>,
     ) -> Result<()> {
         let logger = Arc::new(JobLogger::new());
         let start = Instant::now();
@@ -35,7 +36,7 @@ impl RestoreService {
                 .await?;
 
             let backup_file = self
-                .prepare_archive(downloaded, tmp_path, &cfg.db_type, Arc::clone(&logger))
+                .prepare_archive(downloaded, tmp_path, &cfg.db_type, Arc::clone(&logger), decryption_key)
                 .await?;
 
             self.run_restore(cfg, backup_file, Arc::clone(&logger)).await
@@ -106,7 +107,8 @@ impl RestoreService {
             .await
             .context("another backup or restore of this source is running")?;
         let result = async {
-            let repo = ResticRepo::open(storage, &cfg.generated_id, &self.ctx.edge_key)?;
+            let mut repo = ResticRepo::open(storage, &cfg.generated_id, &self.ctx)?;
+            repo.unlock(&fallback_passwords(&self.ctx, &cfg.generated_id)?, logger).await?;
             restore(&repo, cfg, snapshot_id, logger).await
         }
         .await;

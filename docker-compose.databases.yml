@@ -47,6 +47,23 @@ services:
     networks:
       - portabase
 
+  db-postgres-pitr:
+    container_name: db-postgres-pitr
+    image: postgres:18-alpine
+    command: ["postgres", "-c", "summarize_wal=on", "-c", "checkpoint_timeout=60s", "-c", "max_slot_wal_keep_size=2GB"]
+    ports:
+      - "5442:5432"
+    volumes:
+      - postgres-data-pitr:/var/lib/postgresql
+      - ./scripts/postgres/physical-init.sh:/docker-entrypoint-initdb.d/10-physical.sh:ro
+      - ./scripts/postgres/pitr-init.sh:/docker-entrypoint-initdb.d/20-pitr.sh:ro
+    environment:
+      - POSTGRES_DB=devdb_pitr
+      - POSTGRES_USER=devuser
+      - POSTGRES_PASSWORD=changeme
+    networks:
+      - portabase
+
   db-postgres-19:
     container_name: db-postgres-19
     image: postgres:19-alpine
@@ -225,10 +242,53 @@ services:
       timeout: 5s
       retries: 20
 
+  db-db2:
+    container_name: db-db2
+    image: icr.io/db2_community/db2:12.1.0.0
+    platform: linux/amd64
+    privileged: true
+    ports:
+      - "50010:50000"
+    environment:
+      LICENSE: accept
+      DB2INSTANCE: db2inst1
+      DB2INST1_PASSWORD: changeme
+      DBNAME: TESTDB
+      BLU: "false"
+      ENABLE_ORACLE_COMPATIBILITY: "false"
+    volumes:
+      - db2-data:/database
+      - db2-shared:/shared
+    networks:
+      - portabase
+
+  db-db2-client:
+    container_name: db-db2-client
+    image: icr.io/db2_community/db2:12.1.0.0
+    platform: linux/amd64
+    entrypoint: ["sh", "-c", "id db2inst1 > /dev/null 2>&1 || (groupadd -f db2iadm1 && useradd -m -g db2iadm1 db2inst1 && /opt/ibm/db2/V12.1/instance/db2icrt -s client db2inst1); exec sleep infinity"]
+    volumes:
+      - db2-shared:/agent-shared
+    networks:
+      - portabase
+
+  db-supabase:
+    container_name: db-supabase
+    image: supabase/postgres:17.6.1.054
+    ports:
+      - "5443:5432"
+    environment:
+      POSTGRES_PASSWORD: changeme
+    volumes:
+      - supabase-data:/var/lib/postgresql/data
+    networks:
+      - portabase
+
 volumes:
   postgres-data:
   postgres-data-2:
   postgres-data-physical:
+  postgres-data-pitr:
   postgres-data-19:
   mariadb-data:
   mysql-data:
@@ -241,6 +301,9 @@ volumes:
   valkey-data-auth:
   firebird-data:
   mssql-data:
+  db2-data:
+  db2-shared:
+  supabase-data:
 
 networks:
   portabase:

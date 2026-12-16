@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::services::api::models::agent::log_stream::{LogStreamInfo, RestoreLogs};
 use crate::services::config::DatabaseConfig;
 use crate::utils::deserializer::{deserialize_snake_case, string_or_number_to_string};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,8 @@ pub struct DatabaseStorage {
     pub provider: String,
     #[serde(default, rename = "folderName")]
     pub folder_name: Option<String>,
+    #[serde(default, rename = "pathPrefix", skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +50,8 @@ pub struct DatabaseStatus {
     /// Filled in memory after decrypting `config_ciphertext`; never on the wire.
     #[serde(skip)]
     pub resolved_config: Option<DatabaseConfig>,
+    #[serde(default)]
+    pub keys_ciphertext: Option<String>,
     pub encrypt: bool,
     pub data: DatabaseData,
 }
@@ -55,6 +60,8 @@ pub struct DatabaseStatus {
 pub struct DatabaseData {
     pub backup: BackupInfo,
     pub restore: RestoreInfo,
+    #[serde(default, rename = "logStream")]
+    pub log_stream: Option<LogStreamInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +78,10 @@ pub struct RestoreFile {
     pub url: String,
     #[serde(default, deserialize_with = "string_or_number_to_string")]
     pub size: Option<String>,
+    #[serde(default, rename = "keyCiphertext")]
+    pub key_ciphertext: Option<String>,
+    #[serde(skip)]
+    pub key_b64: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,4 +106,10 @@ pub struct RestoreInfo {
     pub storage: Option<DatabaseStorage>,
     #[serde(default)]
     pub files: Vec<RestoreFile>,
+    #[serde(default, rename = "keyCiphertext")]
+    pub key_ciphertext: Option<String>,
+    #[serde(skip)]
+    pub key_b64: Option<String>,
+    #[serde(default)]
+    pub logs: Option<RestoreLogs>,
 }

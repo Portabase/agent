@@ -19,6 +19,8 @@ pub struct StatusUploadRequest {
     /// Counters of a successful snapshot or sync run, shown by the dashboard.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stats: Option<Value>,
+    #[serde(rename = "encryptionKey", skip_serializing_if = "Option::is_none")]
+    pub encryption_key: Option<String>,
 }
 
 impl ApiClient {
@@ -31,6 +33,7 @@ impl ApiClient {
         remote_path: impl Into<String>,
         total_size: impl Into<u64>,
         backup_id: impl Into<String>,
+        encryption_key: Option<String>,
     ) -> Result<Option<BackupUploadResponse>, ApiError> {
         let body = StatusUploadRequest {
             generated_id: generated_id.into(),
@@ -40,6 +43,7 @@ impl ApiClient {
             size: total_size.into(),
             backup_id: backup_id.into(),
             stats: None,
+            encryption_key,
         };
         self.send_upload_status(agent_id.into(), &body).await
     }
@@ -63,6 +67,7 @@ impl ApiClient {
             size,
             backup_id: backup_id.into(),
             stats: Some(stats),
+            encryption_key: None,
         };
         self.send_upload_status(agent_id.into(), &body).await
     }

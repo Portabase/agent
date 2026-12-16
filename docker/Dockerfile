@@ -69,6 +69,16 @@ RUN ARCH=$(dpkg --print-architecture) \
     && rm /tmp/restic \
     && restic version
 
+# =========================
+# Supabase CLI (Supabase dumps)
+# =========================
+ARG SUPABASE_CLI_VERSION=3.5.0
+RUN ARCH=$(dpkg --print-architecture) \
+    && curl -fsSL -o /tmp/supabase.tar.gz "https://github.com/supabase/cli/releases/download/v${SUPABASE_CLI_VERSION}/supabase_${SUPABASE_CLI_VERSION}_linux_${ARCH}.tar.gz" \
+    && tar -xzf /tmp/supabase.tar.gz -C /usr/local/bin supabase \
+    && rm /tmp/supabase.tar.gz \
+    && supabase --version
+
 ARG TARGETARCH
 
 # =========================
@@ -191,6 +201,7 @@ RUN chmod +x /entrypoint.sh
 
 COPY --from=base /usr/lib/postgresql/ /usr/lib/postgresql/
 COPY --from=base /usr/local/mongodb/bin/ /usr/local/mongodb/bin/
+COPY --from=base /usr/local/bin/supabase /usr/local/bin/supabase
 COPY --from=base /root/.dotnet/tools/ /root/.dotnet/tools/
 COPY --from=mysql-client-tools /mysql-exports/bin/mysqldump /usr/local/bin/mysqldump
 COPY --from=mysql-client-tools /mysql-exports/lib/ /usr/local/lib/

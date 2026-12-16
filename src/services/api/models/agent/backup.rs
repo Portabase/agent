@@ -26,7 +26,7 @@ pub struct BackupResponse {
     pub parent: Option<ParentOffer>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParentOffer {
     #[serde(rename = "backupId")]
     pub backup_id: String,

@@ -3,18 +3,20 @@
 use crate::core::context::Context;
 use crate::domain::factory::DatabaseFactory;
 use crate::services::api::endpoints::status::DatabasePayload;
+use crate::services::api::models::agent::log_stream::{LogStreamReport, RestoreLogPage};
 use crate::services::api::models::agent::status::DatabaseStatus;
 use crate::services::api::models::agent::status::DatabaseStorage;
 use crate::services::api::models::agent::status::PingResult;
-use crate::services::config::{build_config, cluster_method, files_method, DatabaseConfig, DbType, InputDatabaseConfig};
+use crate::services::config::{build_config, cluster_method, files_method, pitr_enabled, DatabaseConfig, DbType, InputDatabaseConfig};
 use crate::settings::CONFIG;
+use crate::utils::edge_key::BackupKeys;
 use crate::utils::file::decrypt_json_gcm;
 use futures::future::try_join_all;
 use reqwest::Client;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
-use tracing::info;
+use tracing::{error, info};
 
 pub fn resolve_dashboard_config(
     status: &mut DatabaseStatus,
@@ -51,11 +53,64 @@ pub fn resolve_restore_storage(status: &mut DatabaseStatus, master_key_b64: &str
     Ok(())
 }
 
+pub fn resolve_backup_keys(status: &DatabaseStatus, edge_key_b64: &str) -> Result<Option<BackupKeys>, String> {
+    let Some(ciphertext) = status.keys_ciphertext.as_deref() else {
+        return Ok(None);
+    };
+    let plaintext = decrypt_json_gcm(ciphertext, edge_key_b64).map_err(|e| format!("Failed to decrypt backup keys: {e}"))?;
+    serde_json::from_slice(&plaintext).map(Some).map_err(|e| format!("Failed to parse backup keys: {e}"))
+}
+
+pub(crate) fn decrypt_key(ciphertext: &str, edge_key_b64: &str) -> Result<String, String> {
+    let plaintext = decrypt_json_gcm(ciphertext, edge_key_b64).map_err(|e| format!("Failed to decrypt restore key: {e}"))?;
+    serde_json::from_slice(&plaintext).map_err(|e| format!("Failed to parse restore key: {e}"))
+}
+
+pub fn resolve_restore_keys(status: &mut DatabaseStatus, edge_key_b64: &str) -> Result<(), String> {
+    let restore = &mut status.data.restore;
+    if let Some(ciphertext) = restore.key_ciphertext.as_deref() {
+        restore.key_b64 = Some(decrypt_key(ciphertext, edge_key_b64)?);
+    }
+    for file in restore.files.iter_mut() {
+        if let Some(ciphertext) = file.key_ciphertext.as_deref() {
+            file.key_b64 = Some(decrypt_key(ciphertext, edge_key_b64)?);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_log_page_keys(page: &mut RestoreLogPage, edge_key_b64: &str) -> Result<(), String> {
+    for file in page.files.iter_mut() {
+        if let Some(ciphertext) = file.key_ciphertext.as_deref() {
+            file.key_b64 = Some(decrypt_key(ciphertext, edge_key_b64)?);
+        }
+    }
+    Ok(())
+}
+
 pub fn payload_method(db: &DatabaseConfig, local_ids: &HashSet<String>) -> Option<&'static str> {
     match db.db_type {
         DbType::Files => local_ids.contains(&db.generated_id).then(|| files_method(db)),
-        DbType::PostgresqlCluster => local_ids.contains(&db.generated_id).then(|| cluster_method(db)),
+        DbType::PostgresqlCluster | DbType::Db2 => local_ids.contains(&db.generated_id).then(|| cluster_method(db)),
         _ => None,
+    }
+}
+
+pub fn payload_pitr(db: &DatabaseConfig, local_ids: &HashSet<String>) -> Option<bool> {
+    match db.db_type {
+        DbType::PostgresqlCluster => local_ids.contains(&db.generated_id).then(|| pitr_enabled(db)),
+        _ => None,
+    }
+}
+
+pub(crate) async fn reachable(db: &DatabaseConfig) -> bool {
+    let db_engine = DatabaseFactory::create_for_backup(db.clone()).await;
+    match db_engine.ping().await {
+        Ok(reachable) => reachable,
+        Err(error) => {
+            error!("Ping {} failed: {error:#}", db.name);
+            false
+        }
     }
 }
 
@@ -76,14 +131,13 @@ impl StatusService {
         &self,
         databases: &[DatabaseConfig],
         local_ids: &HashSet<String>,
+        log_reports: &HashMap<String, LogStreamReport>,
     ) -> Result<PingResult, Box<dyn Error>> {
         let edge_key = &self.ctx.edge_key;
 
         let databases_payload: Vec<DatabasePayload> =
             try_join_all(databases.into_iter().map(|db| async move {
-                let db_engine = DatabaseFactory::create_for_backup(db.clone()).await;
-
-                let reachable = db_engine.ping().await?;
+                let reachable = reachable(db).await;
                 info!("Ping {} => {:?}", db.name, reachable);
 
                 Ok::<DatabasePayload, anyhow::Error>(DatabasePayload {
@@ -92,6 +146,8 @@ impl StatusService {
                     generated_id: &db.generated_id,
                     ping_status: reachable,
                     method: payload_method(db, local_ids),
+                    pitr: payload_pitr(db, local_ids),
+                    log_stream: log_reports.get(&db.generated_id).cloned(),
                 })
             }))
             .await?;
@@ -123,6 +179,18 @@ impl StatusService {
             }
             if let Err(e) = resolve_restore_storage(db, &edge_key.master_key_b64) {
                 tracing::warn!("Snapshot restore storage unreadable for {}: {e}", db.generated_id);
+            }
+            if let Err(e) = resolve_restore_keys(db, &edge_key.master_key_b64) {
+                tracing::warn!("Restore keys unreadable for {}: {e}", db.generated_id);
+            }
+            match resolve_backup_keys(db, &edge_key.master_key_b64) {
+                Ok(Some(keys)) => {
+                    if let Ok(mut map) = self.ctx.backup_keys.write() {
+                        map.insert(db.generated_id.clone(), keys);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("Backup keys unreadable for {}: {e}", db.generated_id),
             }
         }
         Ok(result)

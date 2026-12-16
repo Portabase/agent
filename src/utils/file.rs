@@ -7,6 +7,8 @@ use tokio::fs::File;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use uuid::Uuid;
 
+use crate::utils::edge_key::EncryptionKey;
+
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::Engine;
@@ -53,8 +55,28 @@ pub fn folder_or_default(folder_name: Option<&str>) -> &str {
         .unwrap_or("backups")
 }
 
-pub fn full_file_path(file_name: &String, folder_name: Option<&str>) -> String {
-    format!("{}/{}/{}", folder_or_default(folder_name), chrono::Local::now().format("%Y-%m-%d"), file_name)
+fn is_valid_path_prefix(path_prefix: &str) -> bool {
+    let segments: Vec<&str> = path_prefix.split('/').collect();
+    segments.len() == 2
+        && segments.iter().all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|character| matches!(character, 'a'..='z' | '0'..='9' | '_' | '-'))
+        })
+}
+
+pub fn full_file_path(file_name: &String, folder_name: Option<&str>, path_prefix: Option<&str>) -> String {
+    let folder = folder_or_default(folder_name);
+    let date = chrono::Local::now().format("%Y-%m-%d");
+    match path_prefix {
+        Some(path_prefix) if is_valid_path_prefix(path_prefix) => format!("{}/{}/{}/{}", folder, path_prefix, date, file_name),
+        Some(path_prefix) => {
+            tracing::warn!("Ignoring invalid storage path prefix {:?}, writing to the default path", path_prefix);
+            format!("{}/{}/{}", folder, date, file_name)
+        }
+        None => format!("{}/{}/{}", folder, date, file_name),
+    }
 }
 
 const CHUNK_SIZE: usize = 16 * 1024 * 1024;
@@ -65,14 +87,16 @@ struct FileHeader {
     cipher: String,
     chunk_size: usize,
     base_nonce: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kid: Option<String>,
 }
 
 pub async fn encrypt_file_stream_gcm(
     file_path: PathBuf,
-    master_key_b64: String,
+    encryption: EncryptionKey,
 ) -> Result<impl Stream<Item = Result<Bytes>> + Send + 'static> {
     let master_key_bytes = general_purpose::STANDARD
-        .decode(master_key_b64)
+        .decode(&encryption.key_b64)
         .map_err(|_| anyhow::anyhow!("Invalid base64"))?;
 
     let (tx, rx) = mpsc::channel(8);
@@ -93,6 +117,7 @@ pub async fn encrypt_file_stream_gcm(
             cipher: "AES-256-GCM".to_string(),
             chunk_size: CHUNK_SIZE,
             base_nonce: base_nonce.to_vec(),
+            kid: encryption.kid,
         };
         let header_json = serde_json::to_string(&header).unwrap();
         tx.send(Ok(Bytes::from(header_json + "\n"))).await.unwrap();

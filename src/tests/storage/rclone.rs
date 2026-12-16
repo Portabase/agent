@@ -202,7 +202,7 @@ fn remote_target_handles_an_empty_remote_path() {
 
 #[test]
 fn an_empty_remote_path_falls_back_to_the_global_backup_folder() {
-    let remote_file_path = full_file_path(&"x.tar.gz".to_string(), None);
+    let remote_file_path = full_file_path(&"x.tar.gz".to_string(), None, None);
     assert!(remote_file_path.starts_with("backups/"));
 
     assert_eq!(
@@ -395,6 +395,7 @@ fn test_context() -> Arc<Context> {
             master_key_b64: String::new(),
         },
         api: ApiClient::new(String::new()),
+        backup_keys: Default::default(),
     })
 }
 
@@ -450,7 +451,7 @@ async fn provider_uploads_an_unencrypted_backup_to_minio() {
             },
             BackupMethod::Automatic,
             &storage,
-            Some(false),
+            None,
             "backup-storage-1",
         )
         .await;
@@ -490,7 +491,7 @@ async fn provider_refuses_a_blocked_backend_without_spawning_rclone() {
             },
             BackupMethod::Automatic,
             &storage,
-            Some(false),
+            None,
             "backup-storage-1",
         )
         .await;

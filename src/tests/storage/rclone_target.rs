@@ -242,12 +242,16 @@ async fn s3_target_hosts_a_restic_repository() {
     let cfg = crate::tests::domain::files::files_config(src.path(), &[]);
     let master_key_b64 = general_purpose::STANDARD.encode([7u8; 32]);
 
-    let edge_key = crate::utils::edge_key::EdgeKey {
-        server_url: String::new(),
-        agent_id: "agent-1".into(),
-        master_key_b64: master_key_b64.clone(),
+    let ctx = crate::core::context::Context {
+        edge_key: crate::utils::edge_key::EdgeKey {
+            server_url: String::new(),
+            agent_id: "agent-1".into(),
+            master_key_b64: master_key_b64.clone(),
+        },
+        api: crate::services::api::ApiClient::new(String::new()),
+        backup_keys: Default::default(),
     };
-    let repo = ResticRepo::open(&channel, &cfg.generated_id, &edge_key).unwrap();
+    let repo = ResticRepo::open(&channel, &cfg.generated_id, &ctx).unwrap();
     assert_eq!(repo.repository(), format!("rclone:s3:portabase/backups/restic/{}", cfg.generated_id));
     let snap = snapshot(&repo, &cfg, "bs-1", &JobLogger::new()).await.unwrap();
 

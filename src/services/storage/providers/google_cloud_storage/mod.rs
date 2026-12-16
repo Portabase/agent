@@ -1,3 +1,4 @@
+use crate::utils::edge_key::EncryptionKey;
 pub mod helpers;
 pub mod models;
 
@@ -23,11 +24,11 @@ pub struct GoogleCloudStorageProvider {}
 impl StorageProvider for GoogleCloudStorageProvider {
     async fn upload(
         &self,
-        ctx: Arc<Context>,
+        _ctx: Arc<Context>,
         result: BackupResult,
         _method: BackupMethod,
         storage: &DatabaseStorage,
-        encrypt: Option<bool>,
+        encryption: Option<EncryptionKey>,
         _backup_storage_id: &str,
     ) -> UploadResult {
         let Some(file_path) = result.backup_file else {
@@ -54,9 +55,9 @@ impl StorageProvider for GoogleCloudStorageProvider {
             }
         };
 
-        let encrypt = encrypt.unwrap_or(false);
+        let encrypt = encryption.is_some();
 
-        let upload = match build_stream(&file_path, encrypt, &ctx.edge_key.master_key_b64).await {
+        let upload = match build_stream(&file_path, encryption.as_ref()).await {
             Ok(u) => u,
             Err(e) => {
                 error!("Stream build failed: {}", e);
@@ -85,7 +86,7 @@ impl StorageProvider for GoogleCloudStorageProvider {
 
         let file_name = full_file_name(encrypt);
         info!("Uploading file {}", file_name);
-        let remote_file_path = full_file_path(&file_name, storage.folder_name.as_deref());
+        let remote_file_path = full_file_path(&file_name, storage.folder_name.as_deref(), storage.path_prefix.as_deref());
 
         let client = match build_client(&config).await {
             Ok(c) => c,

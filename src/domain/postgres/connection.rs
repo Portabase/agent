@@ -3,7 +3,10 @@ use crate::services::config::DatabaseConfig;
 use crate::settings::CONFIG;
 use anyhow::Result;
 use std::path::Path;
-use tokio_postgres::{Client, Config, NoTls};
+use super::tls::{SslMode, client_config, ssl_mode};
+use rustls_tokio_postgres::MakeRustlsConnect;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_postgres::{Client, Config, Connection, NoTls};
 use tracing::{error, info};
 
 pub async fn connect(cfg: &DatabaseConfig) -> Result<Client> {
@@ -17,13 +20,30 @@ pub async fn connect(cfg: &DatabaseConfig) -> Result<Client> {
         .password(&cfg.password)
         .dbname(&cfg.database);
 
-    let (client, connection) = config.connect(NoTls).await?;
+    let mode = ssl_mode(cfg)?;
+    if mode == SslMode::Disable {
+        return Ok(drive(config.connect(NoTls).await?));
+    }
+    config.ssl_mode(if mode == SslMode::Prefer {
+        tokio_postgres::config::SslMode::Prefer
+    } else {
+        tokio_postgres::config::SslMode::Require
+    });
+    let tls = MakeRustlsConnect::new(client_config(cfg, mode)?);
+    Ok(drive(config.connect(tls).await?))
+}
+
+fn drive<S, T>((client, connection): (Client, Connection<S, T>)) -> Client
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     tokio::spawn(async move {
         if let Err(e) = connection.await {
             error!("Postgres connection error: {}", e);
         }
     });
-    Ok(client)
+    client
 }
 
 pub async fn server_version(cfg: &DatabaseConfig) -> Result<String> {
@@ -317,7 +337,7 @@ pub async fn drop_all_schemas(cfg: &DatabaseConfig) -> Result<Vec<String>> {
     let rows = client
         .query(
             r#"
-            SELECT nspname FROM pg_namespace
+            SELECT nspname, pg_has_role(current_user, nspowner, 'USAGE') FROM pg_namespace
             WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
               AND nspname NOT LIKE 'pg\_temp\_%'
               AND nspname NOT LIKE 'pg\_toast\_temp\_%'
@@ -326,6 +346,32 @@ pub async fn drop_all_schemas(cfg: &DatabaseConfig) -> Result<Vec<String>> {
             &[],
         )
         .await?;
+    let can_create: bool = client
+        .query_one(
+            "SELECT has_database_privilege(current_database(), 'CREATE')",
+            &[],
+        )
+        .await?
+        .get(0);
+    let not_owned: Vec<String> = rows
+        .iter()
+        .filter(|row| !row.get::<_, bool>(1))
+        .map(|row| row.get(0))
+        .collect();
+    let mut missing = Vec::new();
+    if !can_create {
+        missing.push(format!("CREATE on database {}", cfg.database));
+    }
+    if !not_owned.is_empty() {
+        missing.push(format!("ownership of schemas {}", not_owned.join(", ")));
+    }
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "clean_mode=drop_schemas: {} lacks {}; nothing was dropped",
+            cfg.username,
+            missing.join(" and ")
+        );
+    }
     let schemas: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
     for s in &schemas {
         client
