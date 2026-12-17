@@ -424,7 +424,7 @@ fn fallback_passwords_start_with_the_edge_key_password() {
         backup_keys: Default::default(),
     };
     assert!(fallback_passwords(&ctx, "g1").unwrap().is_empty());
-    ctx.backup_keys.write().unwrap().insert(
+    ctx.store_backup_keys(
         "g1".into(),
         BackupKeys { backup_key_b64: "ZGI=".into(), restic_fallback: strings(&["aa"]) },
     );

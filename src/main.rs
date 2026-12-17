@@ -7,10 +7,12 @@ mod tasks;
 mod tests;
 mod utils;
 
+use crate::core::context::Context;
 use crate::tasks::ping::ping_server;
 use crate::utils::locks::FileLock;
 use crate::utils::logging;
 use utils::redis_client;
+use std::sync::Arc;
 use utils::task_manager::scheduler;
 
 #[tokio::main]
@@ -32,8 +34,9 @@ async fn main() {
         Err(e) => tracing::debug!("Docker socket unavailable, skipping helper sweep: {e}"),
     }
 
-    tokio::join!(ping_server(), async {
+    let ctx = Arc::new(Context::new());
+    tokio::join!(ping_server(ctx.clone()), async {
         let conn = redis_client::redis_connection().await;
-        scheduler::scheduler_loop(conn).await;
+        scheduler::scheduler_loop(conn, ctx).await;
     });
 }
