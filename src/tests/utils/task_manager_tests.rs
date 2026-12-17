@@ -1,19 +1,31 @@
+use crate::core::context::Context;
+use crate::services::api::ApiClient;
 use crate::tests::init_tracing_for_test;
+use crate::utils::edge_key::EdgeKey;
 use crate::utils::task_manager::cron::check_and_update_cron;
 use crate::utils::task_manager::models::PeriodicTask;
 use crate::utils::task_manager::scheduler::{execute_task, scheduler_loop};
 use crate::utils::task_manager::tasks::SCHEDULE_KEY;
 use redis::AsyncCommands;
 use redis::aio::MultiplexedConnection;
+use std::sync::Arc;
 use std::time::Duration;
 use testcontainers::ContainerAsync;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::redis::Redis;
 use url::Host;
 
+fn test_context() -> Arc<Context> {
+    Arc::new(Context {
+        edge_key: EdgeKey { server_url: String::new(), agent_id: "agent-1".into(), master_key_b64: "ZWRnZQ==".into() },
+        api: ApiClient::new(String::new()),
+        backup_keys: Default::default(),
+    })
+}
+
 #[tokio::test]
 async fn execute_task_errors_instead_of_panicking_on_missing_generated_id() {
-    let result = execute_task("tasks.database.periodic_backup", vec![], None).await;
+    let result = execute_task(test_context(), "tasks.database.periodic_backup", vec![], None).await;
 
     let err = result.expect_err("expected an error, not a panic, for empty args");
     assert!(
@@ -25,7 +37,7 @@ async fn execute_task_errors_instead_of_panicking_on_missing_generated_id() {
 #[tokio::test]
 async fn execute_task_errors_instead_of_panicking_on_missing_dbms() {
     let args = vec!["some-generated-id".to_string()];
-    let result = execute_task("tasks.database.periodic_backup", args, None).await;
+    let result = execute_task(test_context(), "tasks.database.periodic_backup", args, None).await;
 
     let err = result.expect_err("expected an error, not a panic, for a single arg");
     assert!(
@@ -94,7 +106,9 @@ async fn scheduler_loop_drops_unreadable_due_tasks_without_panicking() {
     let _: () = conn.zadd(SCHEDULE_KEY, malformed_key, now).await.unwrap();
     let _: () = conn.zadd(SCHEDULE_KEY, missing_key, now).await.unwrap();
 
-    let handle = tokio::spawn(scheduler_loop(conn.clone()));
+    let ctx = test_context();
+    ctx.mark_status_received();
+    let handle = tokio::spawn(scheduler_loop(conn.clone(), ctx));
     let abort_handle = handle.abort_handle();
 
     let outcome = tokio::time::timeout(Duration::from_millis(1500), handle).await;
@@ -113,4 +127,35 @@ async fn scheduler_loop_drops_unreadable_due_tasks_without_panicking() {
             panic!("scheduler_loop exited instead of continuing to loop: {join_result:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn scheduler_loop_waits_for_the_first_status_before_running_due_tasks() {
+    init_tracing_for_test();
+    let (_container, mut conn) = start_redis().await;
+
+    let key = "redbeat:due-before-first-status";
+    let due = chrono::Local::now().timestamp() - 60;
+    let task = PeriodicTask {
+        task: "tasks.test.unknown".to_string(),
+        cron: "0 * * * * *".to_string(),
+        args: vec![],
+        enabled: true,
+        metadata: None,
+    };
+    let _: () = conn.hset(key, "data", serde_json::to_string(&task).unwrap()).await.unwrap();
+    let _: () = conn.zadd(SCHEDULE_KEY, key, due).await.unwrap();
+
+    let ctx = test_context();
+    let handle = tokio::spawn(scheduler_loop(conn.clone(), ctx.clone()));
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let score: Option<i64> = conn.zscore(SCHEDULE_KEY, key).await.unwrap();
+    assert_eq!(score, Some(due), "a due task must wait for the first status");
+
+    ctx.mark_status_received();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let score: Option<i64> = conn.zscore(SCHEDULE_KEY, key).await.unwrap();
+    handle.abort();
+    assert!(score.unwrap() > due, "the task runs and is rescheduled once the status arrived");
 }

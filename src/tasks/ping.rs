@@ -6,8 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info};
 
-pub async fn ping_server() {
-    let ctx = Arc::new(Context::new());
+pub async fn ping_server(ctx: Arc<Context>) {
     let mut agent = Agent::new(ctx.clone()).await;
 
     loop {

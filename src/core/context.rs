@@ -10,7 +10,7 @@ pub struct Context {
     #[allow(dead_code)]
     pub edge_key: EdgeKey,
     pub api: ApiClient,
-    pub backup_keys: RwLock<HashMap<String, BackupKeys>>,
+    pub backup_keys: RwLock<Option<HashMap<String, BackupKeys>>>,
 }
 
 impl Context {
@@ -51,7 +51,23 @@ impl Context {
     }
 
     pub fn backup_keys_for(&self, generated_id: &str) -> Option<BackupKeys> {
-        self.backup_keys.read().ok()?.get(generated_id).cloned()
+        self.backup_keys.read().ok()?.as_ref()?.get(generated_id).cloned()
+    }
+
+    pub fn store_backup_keys(&self, generated_id: String, keys: BackupKeys) {
+        if let Ok(mut map) = self.backup_keys.write() {
+            map.get_or_insert_with(HashMap::new).insert(generated_id, keys);
+        }
+    }
+
+    pub fn mark_status_received(&self) {
+        if let Ok(mut map) = self.backup_keys.write() {
+            map.get_or_insert_with(HashMap::new);
+        }
+    }
+
+    pub fn status_received(&self) -> bool {
+        self.backup_keys.read().map(|map| map.is_some()).unwrap_or(false)
     }
 
     pub fn encryption_key_for(&self, generated_id: &str) -> EncryptionKey {
