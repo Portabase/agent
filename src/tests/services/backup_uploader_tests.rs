@@ -248,7 +248,7 @@ async fn encrypted_local_upload(backup_key_b64: Option<&str>) -> (serde_json::Va
         backup_keys: Default::default(),
     };
     if let Some(key) = backup_key_b64 {
-        ctx.backup_keys.write().unwrap().insert(
+        ctx.store_backup_keys(
             "gen-1".to_string(),
             BackupKeys { backup_key_b64: key.to_string(), restic_fallback: vec![] },
         );

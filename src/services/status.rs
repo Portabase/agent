@@ -184,15 +184,12 @@ impl StatusService {
                 tracing::warn!("Restore keys unreadable for {}: {e}", db.generated_id);
             }
             match resolve_backup_keys(db, &edge_key.master_key_b64) {
-                Ok(Some(keys)) => {
-                    if let Ok(mut map) = self.ctx.backup_keys.write() {
-                        map.insert(db.generated_id.clone(), keys);
-                    }
-                }
+                Ok(Some(keys)) => self.ctx.store_backup_keys(db.generated_id.clone(), keys),
                 Ok(None) => {}
                 Err(e) => tracing::warn!("Backup keys unreadable for {}: {e}", db.generated_id),
             }
         }
+        self.ctx.mark_status_received();
         Ok(result)
     }
 }

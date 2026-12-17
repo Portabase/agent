@@ -110,7 +110,7 @@ fn encryption_key_falls_back_to_the_edge_key_without_backup_keys() {
 fn encryption_key_uses_the_database_backup_key_when_known() {
     use crate::utils::edge_key::BackupKeys;
     let ctx = context_with_edge_key("ZWRnZQ==");
-    ctx.backup_keys.write().unwrap().insert(
+    ctx.store_backup_keys(
         GID.to_string(),
         BackupKeys { backup_key_b64: "ZGI=".to_string(), restic_fallback: vec!["aa".to_string()] },
     );

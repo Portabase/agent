@@ -13,8 +13,12 @@ use std::sync::Arc;
 use tracing::error;
 use tracing::info;
 
-pub async fn scheduler_loop(mut conn: MultiplexedConnection) {
+pub async fn scheduler_loop(mut conn: MultiplexedConnection, ctx: Arc<Context>) {
     loop {
+        if !ctx.status_received() {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            continue;
+        }
         let now = chrono::Local::now().timestamp();
 
         let due: Vec<String> = match conn.zrangebyscore(SCHEDULE_KEY, 0, now).await {
@@ -55,11 +59,13 @@ pub async fn scheduler_loop(mut conn: MultiplexedConnection) {
             }
             let task_clone = task.clone();
             let mut conn_clone = conn.clone();
+            let task_ctx = ctx.clone();
 
             tokio::spawn(async move {
                 // Never log metadata: it carries decrypted storage channels (secrets).
                 info!("Executing task={} args={:?}", task_clone.task, task_clone.args);
                 if let Err(e) = execute_task(
+                    task_ctx,
                     task_clone.task.as_str(),
                     task_clone.args,
                     task_clone.metadata,
@@ -104,6 +110,7 @@ fn merged_config(ctx: &Arc<Context>) -> crate::services::config::DatabasesConfig
 }
 
 pub async fn execute_task(
+    ctx: Arc<Context>,
     task: &str,
     args: Vec<String>,
     metadata: Option<Value>,
@@ -118,7 +125,6 @@ pub async fn execute_task(
                 .ok_or_else(|| anyhow::anyhow!("Missing dbms argument"))?;
             info!("{} | {}", generated_id, dbms);
 
-            let ctx = Arc::new(Context::new());
             let backup_service = BackupService::new(ctx.clone());
 
             let config = merged_config(&ctx);
