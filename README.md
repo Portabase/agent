@@ -61,6 +61,24 @@ You have 4 ways to install Portabase Agent:
 
 **Ensure Docker is installed on your machine before getting started.**
 
+### Run the container as a non-root user
+
+Set `user: "10001:10001"` on the agent service in Docker Compose, or pass
+`--user 10001:10001` to `docker run`, to use the image's `portabase` account.
+For Kubernetes, see the [Helm example](helm/README.md#run-as-a-non-root-user).
+
+Before switching an existing agent, grant this identity read access to any
+mounted configuration and backup sources, and write access to existing state
+and its directory (`/config` by default), restore destinations, local backup
+output mounts, and `/var/log/app` if file logging is enabled. Apply these
+permissions on the host for bind mounts.
+
+If you back up Docker volumes, keep the Docker socket mount and use Compose
+`group_add` (or `docker run --group-add`) with the socket's numeric group ID
+when the socket grants group access. On Linux, get the ID with
+`stat -Lc '%g' /var/run/docker.sock`. The socket gives the agent access to the
+Docker daemon and is only needed for Docker-volume sources.
+
 ## Contributors
 
 [![Contributors](https://contrib.rocks/image?repo=Portabase/agent-rust)](https://github.com/Portabase/agent-rust/graphs/contributors)
