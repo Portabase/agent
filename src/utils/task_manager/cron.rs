@@ -1,7 +1,7 @@
 use crate::utils::task_manager::models;
 use crate::utils::task_manager::tasks::{remove_task, upsert_task};
 use crate::utils::text::normalize_cron;
-use chrono::Local;
+use chrono::{DateTime, Local, TimeZone};
 use cron::Schedule;
 use redis::AsyncCommands;
 use redis::aio::MultiplexedConnection;
@@ -11,8 +11,24 @@ use tracing::debug;
 use tracing::info;
 
 pub fn next_run_timestamp(expr: &str) -> Option<i64> {
+    Some(next_run_after(expr, &Local::now())?.timestamp())
+}
+
+pub fn next_run_after<Tz: TimeZone>(expr: &str, after: &DateTime<Tz>) -> Option<DateTime<Tz>> {
     let schedule = Schedule::from_str(expr).ok()?;
-    Some(schedule.upcoming(Local).next()?.timestamp())
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    let is_restricted = |field: &str| field != "*" && field != "?";
+    if fields.len() == 6 && is_restricted(fields[3]) && is_restricted(fields[5]) {
+        let with_day_field = |index: usize| {
+            let mut variant = fields.clone();
+            variant[index] = "*";
+            Schedule::from_str(&variant.join(" "))
+                .ok()
+                .and_then(|variant_schedule| variant_schedule.after(after).next())
+        };
+        return with_day_field(5).into_iter().chain(with_day_field(3)).min();
+    }
+    schedule.after(after).next()
 }
 
 pub async fn check_and_update_cron(
