@@ -16,6 +16,7 @@ pub struct Settings {
     pub restore_path: Option<String>,
     pub polling: usize,
     pub timezone: String,
+    pub reported_timezone: Option<String>,
     pub log: String,
     pub log_to_file: bool,
     pub chunk_size: usize, // bytes
@@ -92,6 +93,10 @@ impl Settings {
             restore_path: parse_restore_path(env::var("RESTORE_PATH").ok()),
             polling: polling_seconds,
             timezone: tz,
+            reported_timezone: resolve_timezone(
+                env::var("TZ"),
+                std::path::Path::new("/usr/share/zoneinfo"),
+            ),
             log: env::var("LOG")
                 .or_else(|_| env::var("LOG_LEVEL"))
                 .unwrap_or_else(|_| "info".into()),
@@ -106,6 +111,17 @@ impl Settings {
 }
 
 pub static CONFIG: LazyLock<Settings> = LazyLock::new(Settings::from_env);
+
+pub(crate) fn resolve_timezone(
+    tz_env: Result<String, env::VarError>,
+    zoneinfo_dir: &std::path::Path,
+) -> Option<String> {
+    tz_env
+        .ok()
+        .map(|value| value.trim().trim_start_matches(':').to_string())
+        .filter(|value| !value.is_empty() && zoneinfo_dir.join(value).is_file())
+        .or_else(|| iana_time_zone::get_timezone().ok())
+}
 
 pub(crate) fn parse_max_concurrent_backups(value: Result<String, env::VarError>) -> Option<usize> {
     match value {

@@ -1,4 +1,4 @@
-use crate::utils::task_manager::cron::next_run_timestamp;
+use crate::utils::task_manager::cron::{next_run_after, next_run_timestamp};
 use crate::utils::text::normalize_cron;
 use cron::Schedule;
 use std::str::FromStr;
@@ -94,4 +94,56 @@ fn normalization_does_not_break_schedule_parsing() {
     let next = schedule.upcoming(chrono::Local).next();
 
     assert!(next.is_some());
+}
+
+fn utc(value: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+}
+
+#[test]
+fn both_day_fields_match_either_like_standard_cron() {
+    let expr = normalize_cron("0 2 1 * 1");
+
+    assert_eq!(next_run_after(&expr, &utc("2026-12-20T00:00:00Z")), Some(utc("2026-12-21T02:00:00Z")));
+    assert_eq!(next_run_after(&expr, &utc("2026-12-29T00:00:00Z")), Some(utc("2027-01-01T02:00:00Z")));
+}
+
+#[test]
+fn single_day_field_is_unchanged() {
+    let expr = normalize_cron("0 2 * * 1");
+
+    assert_eq!(next_run_after(&expr, &utc("2026-12-29T00:00:00Z")), Some(utc("2027-01-04T02:00:00Z")));
+}
+
+#[test]
+fn invalid_day_of_week_stays_invalid_when_day_of_month_is_set() {
+    let expr = normalize_cron("0 2 1 * 9");
+
+    assert_eq!(next_run_after(&expr, &utc("2026-12-20T00:00:00Z")), None);
+}
+
+#[test]
+fn expressions_without_both_day_fields_keep_the_crate_schedule() {
+    let expressions = [
+        "0 3 * * *", "*/15 * * * *", "0 */6 * * *", "30 2 * * 0", "0 4 1 * *", "0 1 1 1 *",
+        "0 0 * * 1-5", "15 3 1,15 * *", "0 2 * 1-6 6", "5 4 * * 7", "0 22 * * 1,3,5", "0 0 29 2 *",
+    ];
+    let starts = [
+        "2026-01-01T00:00:00Z", "2026-02-28T23:59:00Z", "2026-03-29T00:30:00Z", "2026-06-15T12:00:00Z",
+        "2026-10-25T01:30:00Z", "2026-12-31T23:59:59Z", "2027-02-28T00:00:00Z",
+    ];
+    for expression in expressions {
+        let normalized = normalize_cron(expression);
+        let schedule = Schedule::from_str(&normalized).unwrap();
+        for start in starts {
+            let after = utc(start);
+            assert_eq!(
+                next_run_after(&normalized, &after),
+                schedule.after(&after).next(),
+                "{expression} after {start}"
+            );
+        }
+    }
 }
