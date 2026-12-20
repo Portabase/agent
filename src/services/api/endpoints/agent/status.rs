@@ -25,6 +25,8 @@ pub struct DatabasePayload<'a> {
 #[derive(Serialize)]
 pub struct StatusRequest<'a> {
     pub version: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<&'a str>,
     pub databases: Vec<DatabasePayload<'a>>,
 }
 
@@ -33,9 +35,14 @@ impl ApiClient {
         &self,
         agent_id: impl Into<String>,
         version: &'a str,
+        timezone: Option<&'a str>,
         databases: Vec<DatabasePayload<'a>>,
     ) -> Result<Option<PingResult>, ApiError> {
-        let body = StatusRequest { version, databases };
+        let body = StatusRequest {
+            version,
+            timezone,
+            databases,
+        };
 
         let agent_id = agent_id.into();
         let path = format!("/agent/{}/status", agent_id);

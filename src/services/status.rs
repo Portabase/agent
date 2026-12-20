@@ -156,7 +156,12 @@ impl StatusService {
         let mut result = self
             .ctx
             .api
-            .agent_status(&edge_key.agent_id, &version_str, databases_payload)
+            .agent_status(
+                &edge_key.agent_id,
+                &version_str,
+                CONFIG.reported_timezone.as_deref(),
+                databases_payload,
+            )
             .await?
             .unwrap();
 
