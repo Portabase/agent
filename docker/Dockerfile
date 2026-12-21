@@ -192,22 +192,24 @@ RUN curl -sSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh \
 
 WORKDIR /app
 
-RUN mkdir -p /config
+RUN groupadd --gid 10001 portabase \
+    && useradd --uid 10001 --gid portabase --create-home portabase \
+    && install -d -o portabase -g portabase /config /var/locks /var/log/app \
+    && install -d -m 0700 -o portabase -g portabase /var/lib/portabase/redis
 
 COPY --from=builder /app/target/release/app /usr/local/bin/app
 COPY --from=builder /app/version.env /app/version.env
-COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+COPY --chmod=0755 entrypoint.sh /entrypoint.sh
 
 COPY --from=base /usr/lib/postgresql/ /usr/lib/postgresql/
 COPY --from=base /usr/local/mongodb/bin/ /usr/local/mongodb/bin/
 COPY --from=base /usr/local/bin/supabase /usr/local/bin/supabase
-COPY --from=base /root/.dotnet/tools/ /root/.dotnet/tools/
+COPY --from=base /root/.dotnet/tools/ /opt/sqlpackage/
 COPY --from=mysql-client-tools /mysql-exports/bin/mysqldump /usr/local/bin/mysqldump
 COPY --from=mysql-client-tools /mysql-exports/lib/ /usr/local/lib/
 RUN chmod +x /usr/local/bin/mysqldump && ldconfig
 
-ENV PATH="$PATH:/usr/local/dotnet:/root/.dotnet/tools"
+ENV PATH="$PATH:/usr/local/dotnet:/opt/sqlpackage"
 ENV APP_ENV=production
 
 ENTRYPOINT ["/usr/bin/tini", "-s", "--"]

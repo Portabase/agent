@@ -23,11 +23,14 @@ fi
 
 echo "[INFO] Project: ${PROJECT_NAME_VERSION}"
 
+RUN_UID=$(id -u)
 
 if [ -n "$TZ" ]; then
     if [ -f "/usr/share/zoneinfo/$TZ" ]; then
-        ln -sf /usr/share/zoneinfo/$TZ /etc/localtime
-        echo "$TZ" > /etc/timezone
+        if [ "$RUN_UID" -eq 0 ]; then
+            ln -sf "/usr/share/zoneinfo/$TZ" /etc/localtime
+            echo "$TZ" > /etc/timezone
+        fi
         echo "[INFO] Timezone set to $TZ"
     else
         echo "[WARN] Timezone '$TZ' not found. Using default."
@@ -37,7 +40,12 @@ fi
 REDIS_PORT=65515
 echo "[entrypoint] APP_ENV=$APP_ENV"
 echo "[entrypoint] Starting Redis..."
-redis-server --port $REDIS_PORT --daemonize yes
+set -- --port "$REDIS_PORT" --daemonize yes
+if [ "$APP_ENV" = "production" ] && [ "$RUN_UID" -ne 0 ]; then
+    REDIS_DIR=/var/lib/portabase/redis
+    set -- "$@" --dir "$REDIS_DIR" --pidfile "$REDIS_DIR/redis.pid"
+fi
+redis-server "$@"
 
 echo "[entrypoint] Waiting for Redis to be ready..."
 MAX_RETRIES=20
